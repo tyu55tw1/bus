@@ -66,14 +66,16 @@ async function railTimes(kind, o, d, day) {
   return rows;
 }
 
-async function board(k, path, pick) {   // 30 秒內重複用同一份（省 TDX 額度）
-  if (BOARD[k] && Date.now() - BOARD[k].t < 30e3) return BOARD[k].v;
+async function board(k, path, pick, ttl = 30e3) {   // 30 秒內重複用同一份（省 TDX 額度）
+  if (BOARD[k] && Date.now() - BOARD[k].t < ttl) return BOARD[k].v;
   const v = pick(await tdx(path));
   BOARD[k] = {t: Date.now(), v};
   return v;
 }
 const traDelays = o => board("tra|" + o, `v3/Rail/TRA/StationLiveBoard/Station/${o}?$format=JSON`,
-  j => Object.fromEntries((j.StationLiveBoards || []).map(x => [x.TrainNo, x.DelayTime ?? 0])));
+  j => Object.fromEntries((j.StationLiveBoards || []).map(x => [x.TrainNo, x.DelayTime ?? 0])),
+  // 1.9：誤點 1 分鐘查一次就夠；公車時刻表還沒補齊時 3 分鐘一次，把 TDX 每分鐘 5 次的額度讓給時刻表
+  typeof schedPending === "function" && schedPending() ? 180e3 : 60e3);
 const metroBoard = op => board("metro|" + op, `v2/Rail/Metro/LiveBoard/${op}?$format=JSON`, j => j);
 
 // 捷運某站的即時到站（電腦版 metro_rows）

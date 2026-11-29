@@ -192,6 +192,10 @@ function schedNext(f) {   // 大卡片用：晚於現在的第一班
   return m == null ? null : si.about + minHm(m);
 }
 
+// 還有常用公車沒有時刻表（或過期）
+function schedPending() {
+  return DB.data.favs.some(f => f.t === "bus" && f.city && f.stop && !(SCH[schKey(f)] && Date.now() - SCH[schKey(f)].t < SDAYS));
+}
 let schedBusy = false, schedTimer = null;
 async function refreshSched(favs) {
   if (schedBusy) return;
@@ -253,9 +257,12 @@ async function refreshLive() {
   if (errs.length && !Object.keys(eta).length) LIVE.err = errs[0];   // 全部失敗就保留上一次的資料
   else { LIVE.eta = eta; LIVE.err = errs[0] || ""; LIVE.t = new Date(); }
   renderFav();
+  // 1.9：公車時刻表還沒補齊就先查時刻表（不然台鐵、到站每 30 秒把 TDX 額度用完，時刻表永遠排不到）
+  const pend = LIVE.t && favs.length && schedPending();
+  if (pend) { await refreshSched(favs); renderFav(); }
   if (trains) { await refreshRailFavs(); renderFav(); }   // 火車、捷運（rail.js）
   LIVE.busy = false;
-  if (LIVE.t && favs.length) { await refreshSched(favs); renderFav(); }
+  if (!pend && LIVE.t && favs.length) { await refreshSched(favs); renderFav(); }
 }
 
 // ════════════ 附近（手機定位 → 300 公尺內的站牌 → 每站經過的公車幾分到；照電腦版 nearby_stops＋nearby_board） ════════════
@@ -625,7 +632,7 @@ function busThen(f, e) {
   const t = new Date().toTimeString().slice(0, 5);
   if (e.first && (e.st === 3 || (e.last && t > e.last))) return `明天首班 ${e.first}`;
   if (e.first && t < e.first) return `首班 ${e.first}`;
-  if (e.next) return `下一班約 ${e.next}`;
+  if (e.next) return `下一班約 ${e.next.replace(/^約 /, "")}`;
   return "";
 }
 
@@ -684,8 +691,8 @@ function hintHtml() {
     const nx = schedNext(x);
     if (/末班/.test(e.t)) msg = `今天的車都開走了${e.first ? `，明天首班 ${e.first}` : ""}`;
     else if (/未營運/.test(e.t)) msg = "今天沒有營運";
-    else if (/尚未發車/.test(e.t)) msg = nx ? `下一班還沒從起點發車，時刻表推算約 ${nx} 到，走過去 ${walk} 分鐘` : "下一班還沒從起點發車，發車後就會顯示幾分到";
-    else if (nx) msg = `下一班約 ${nx}（時刻表推算），走過去 ${walk} 分鐘`;
+    else if (/尚未發車/.test(e.t)) msg = nx ? `下一班還沒從起點發車，時刻表推算約 ${nx.replace(/^約 /, "")} 到，走過去 ${walk} 分鐘` : "下一班還沒從起點發車，發車後就會顯示幾分到";
+    else if (nx) msg = `下一班約 ${nx.replace(/^約 /, "")}（時刻表推算），走過去 ${walk} 分鐘`;
     else msg = "現在沒有到站資料，可能還沒發車或末班已過";
   }
   return `<button class="hint press" data-act="fav" data-i="${i}">${big}<p>${title}<br>${esc(msg)}</p></button>`;
