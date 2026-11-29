@@ -2,7 +2,9 @@
 // 照電腦版 trip.py（api_places、api_trip、taxi）和 transit.py（plan、parse_route）。地點搜尋用 OpenStreetMap（網頁直接查，有 CORS）；
 // 路線規劃是 TDX maas/routing，由 App 代查（外殼 1.3 起認得 maas/ 開頭）。用 app.js 的 tdx()、here()、meters()、DB…
 "use strict";
-const TRIP = {q: "", from: "here", cands: null, busy: false, err: "", dest: null, res: null};
+const TRIP = {q: "", from: "here", fromP: null, when: "", cands: null, busy: false, err: "", dest: null, res: null};   // 1.13：fromP 其他起點、when 指定出發時間（"YYYY-MM-DDTHH:MM"，空＝現在）
+const tripWhen = () => TRIP.when ? new Date(TRIP.when) : null;
+const whenTxt = w => { const d = new Date(w); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
 const WALK_NEAR = 1200, NO_TRANSIT = 800, WALK_M_MIN = 70;   // 跟電腦版一樣
 const nq = s => String(s || "").replace(/\s+/g, "").replace(/台/g, "臺").toLowerCase();
 
@@ -49,6 +51,7 @@ async function tripOrigin() {
   const D = DB.data;
   if (TRIP.from === "home" && D.home?.lat) return {name: "家", lat: +D.home.lat, lon: +D.home.lon};
   if (TRIP.from === "work" && D.work?.lat) return {name: "公司", lat: +D.work.lat, lon: +D.work.lon};
+  if (TRIP.from === "other" && TRIP.fromP) return TRIP.fromP;
   const p = await here();
   return {name: "目前位置", lat: p.latitude, lon: p.longitude};
 }
@@ -131,7 +134,7 @@ const isoMin = t => `${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate()
 async function plans(o, d, when, all, again) {   // when：幾點出發（Date，不給＝現在＋1 分；問 AI 會給）；all：不挑、全部方案（問 AI 最晚一班用）
   const t = when || new Date(Date.now() + 60e3), dep = isoMin(t) + ":00", t0 = Date.now();
   const q = `origin=${o.lat.toFixed(6)},${o.lon.toFixed(6)}&destination=${d.lat.toFixed(6)},${d.lon.toFixed(6)}&gc=0.5&top=5&transit=3,4,5,6` +
-    `&transfer_time=5,40&first_mile_mode=0&first_mile_time=15&last_mile_mode=0&last_mile_time=15&depart=${dep}`;
+    `&transfer_time=5,60&first_mile_mode=0&first_mile_time=15&last_mile_mode=0&last_mile_time=15&depart=${dep}`;
   let j;
   try { j = await tdx("maas/routing?" + q); } catch (e) {
     if (/HTTP (Error )?40[04]/.test(e.message)) {   // 40001：這兩個地點之間查不到大眾運輸
@@ -256,6 +259,12 @@ function paintGo() {
     const g = goInfo(p), f = p.first, lv = GO.live[p.key];
     const go = card.querySelector("[data-go]"), fb = card.querySelector("[data-fb]");
     if (!g) { go.innerHTML = `<div class="big">現在出發</div>`; fb.textContent = "全程走路"; return; }
+    if (R.when) {   // 1.13 指定出發時間：照時刻表，不倒數、不查即時
+      go.innerHTML = `<div class="big"><b>${esc(hm(p.start))}</b> 出門</div><div class="at">${esc(whenTxt(R.when).split(" ")[0])}・照時刻表</div>`;
+      fb.innerHTML = `${f.emoji} ${f.label} ${esc(f.line && !f.line.includes(f.label) ? f.line : "")}・時刻表 <b>${esc(hm(f.start))}</b> 從「${esc(f.from)}」開`;
+      card.querySelector("[data-arr]").innerHTML = `${esc(hm(p.start))} 出門 → 預計 <b>${esc(hm(p.end))}</b> 到`;
+      return;
+    }
     go.innerHTML = g.left >= 1 ? `<div class="big">再<b>${g.left}</b>分鐘出門</div><div class="at">${minHm(Math.round(g.leave) % 1440)} 出門</div>` :
       g.left >= -1 ? `<div class="big now">現在出門</div><div class="at">走 ${p.before} 分到${esc(f.from)}</div>` :
       `<div class="big late">這班可能趕不上了</div><div class="at">${g.src === "live" ? "看下一班" : "按上面的起點再規劃一次"}</div>`;
@@ -315,7 +324,7 @@ async function tripCombo(o, d) {
   if (meters(d.lat, d.lon, la, lo) > 40000) return {ok: false, why: "目的地附近 40 公里內沒有火車站"};
   if (meters(o.lat, o.lon, la, lo) < 1500 || meters(o.lat, o.lon, la, lo) > meters(o.lat, o.lon, d.lat, d.lon) * 1.3)
     return {ok: false, why: "最近的車站離你很近或在反方向，直接叫車比較划算"};
-  const ps = await plans(o, st);
+  const ps = await plans(o, st, tripWhen());
   if (!ps.length) return {ok: false, why: `到${name}站也找不到大眾運輸`};
   return {ok: true, station: name.endsWith("站") ? name : name + "車站", plan: ps.find(p => p.tags.includes("最快到")) || ps[0],
     taxi: taxi(st, d), maps: gmaps(st, d, "driving")};
@@ -400,11 +409,11 @@ async function tripGo(dest) {
   try {
     const o = await tripOrigin(), d = dest, straight = meters(o.lat, o.lon, d.lat, d.lon);
     const res = {o, d, straight, walk: {min: Math.max(1, Math.round(straight * 1.25 / WALK_M_MIN)), m: Math.round(straight * 1.25)}, plans: [], perr: "",
-      time: new Date().toTimeString().slice(0, 5)};
+      time: TRIP.when ? whenTxt(TRIP.when) + " 出發" : new Date().toTimeString().slice(0, 5) + " 規劃", when: TRIP.when};
     if (straight >= 60) {
       res.taxi = taxi(o, d);
       if (straight > NO_TRANSIT && !window.BusBridge?.ver) { res.plans = null; res.perr = "要先更新公車 App 到 1.3 版（我的助手「📱 主畫面小工具」下載）"; }
-      else if (straight > NO_TRANSIT) { try { res.plans = await plans(o, d); } catch (e) { res.plans = null; res.perr = e.message; } }
+      else if (straight > NO_TRANSIT) { try { res.plans = await plans(o, d, tripWhen()); } catch (e) { res.plans = null; res.perr = e.message; } }
       else res.skipped = true;
     } else res.same = true;
     if (TRIP.dest !== dest) return;   // 等的時候按了返回或換了地點
@@ -414,13 +423,43 @@ async function tripGo(dest) {
   Object.assign(GO, {live: {}, combo: null, comboErr: null, park: null});
   renderTrip();
   const R = TRIP.res;
-  if (R?.plans?.length) loadLives(true);
-  else if (R && Array.isArray(R.plans) && !R.skipped && R.straight > 3000) loadCombo();
+  if (R?.plans?.length && !R.when) loadLives(true);   // 指定時間：不用查即時到站
+  if (R && Array.isArray(R.plans) && !R.skipped && R.straight > 3000 && (!R.plans.length || tripSlow(R))) loadCombo();
 }
-// 換起點：在結果頁就重新規劃
+const tripSlow = R => !!(R && R.plans?.length && R.straight > 3000 && Math.min(...R.plans.map(p => p.min || 0)) > 90);
+// 換起點：在結果頁就重新規劃（1.13：「其他」先搜尋地點）
 function tripFrom(k) {
   const q = $("#tp-q"); if (q) TRIP.q = q.value;
+  if (k === "other") return pickFrom();
   TRIP.from = k;
+  if (TRIP.dest && $("#trip-res")) return tripGo(TRIP.dest);
+  renderTrip();
+}
+
+// 1.13：選「其他」起點（照電腦版 pickPlace「從哪裡出發」）：彈出搜尋，找到點一下就用（不存）
+function pickFrom() {
+  UI.sheet("從哪裡出發", `<form class="field where-in" id="tf-f">${icon("search")}<input type="search" id="tf-q" enterkeyhint="search" placeholder="地名、學校或地址，例如：中華醫事科大" autocomplete="off"><button class="textbtn" type="submit">搜尋</button></form><div id="tf-res"></div>`);
+  const f = $("#tf-f"), out = $("#tf-res");
+  setTimeout(() => $("#tf-q")?.focus(), 200);
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const q = $("#tf-q").value.trim(); if (!q) return;
+    $("#tf-q").blur();
+    out.innerHTML = `<div class="cap"><span class="spin"></span>搜尋中…</div>`;
+    const c = await findPlaces(q, null);
+    if (!c.length) { out.innerHTML = `<div class="note">找不到「${esc(q)}」，加上縣市或路名再試試。</div>`; return; }
+    out.innerHTML = `<div class="cardlist">` + c.map((p, i) => `<button class="rowlink place press" data-i="${i}"><span class="w"><b>${esc(p.name)}</b><span>${esc(p.addr || "")}</span></span></button>`).join("") + `</div>`;
+    out.querySelectorAll("[data-i]").forEach(b => b.onclick = () => {
+      const p = c[+b.dataset.i];
+      TRIP.fromP = {name: p.name, lat: p.lat, lon: p.lon}; TRIP.from = "other";
+      UI.closeSheet();
+      if (TRIP.dest && $("#trip-res")) tripGo(TRIP.dest); else renderTrip();
+    });
+  };
+}
+// 1.13：出發時間（現在／指定）；改了在結果頁就重新規劃
+function tripSetWhen(v) {
+  TRIP.when = v || "";
   if (TRIP.dest && $("#trip-res")) return tripGo(TRIP.dest);
   renderTrip();
 }
@@ -462,8 +501,12 @@ const kmTxt = m => m >= 1000 ? `${(m / 1000).toFixed(1)} 公里` : `${Math.round
 function tripFromHtml() {
   const D = DB.data, k = TRIP.from;
   const froms = [["here", "📍 目前位置"], ["home", "🏠 家"], ["work", "🏢 公司"]].filter(([v]) => v === "here" || D[v]?.lat);
+  // 1.13：照電腦版 fromChips 加「🔍 其他」起點（這次用，不存）；再加出發時間（照電腦版查路線的「現在／指定時間」）
   return `<div class="fromrow"><span class="lab">從</span><div class="chips scrollx">` +
-    froms.map(([v, t]) => `<button class="chip press" aria-pressed="${k === v}" data-act="tfrom" data-k="${v}">${t}</button>`).join("") + `</div></div>`;
+    froms.map(([v, t]) => `<button class="chip press" aria-pressed="${k === v}" data-act="tfrom" data-k="${v}">${t}</button>`).join("") +
+    `<button class="chip press" aria-pressed="${k === "other"}" data-act="tfrom" data-k="other">🔍 ${k === "other" && TRIP.fromP ? esc(String(TRIP.fromP.name).slice(0, 8)) : "其他"}</button></div></div>` +
+    `<div class="fromrow"><span class="lab">時間</span><div class="chips scrollx"><button class="chip press" aria-pressed="${!TRIP.when}" data-act="tnow">現在出發</button>` +
+    `<label class="chip pick" aria-pressed="${!!TRIP.when}">${TRIP.when ? esc(whenTxt(TRIP.when)) + " 出發" : "指定出發時間"}<input type="datetime-local" id="tp-when" value="${esc(TRIP.when)}" aria-label="出發時間"></label></div></div>`;
 }
 
 // 想去哪（電腦版 openWhere）：搜尋框、問 AI、起點、回家／去公司、常去地點或候選地點
@@ -532,7 +575,7 @@ function renderTripRes(box) {
   const near = R.skipped || R.straight <= WALK_NEAR, noBus = Array.isArray(R.plans) && !R.plans.length && !R.skipped;
   if (near) h += walkCard(R, true);
   if (R.plans === null) h += errBox("trip", {message: R.perr || "路線規劃查不到"}, () => tripGo(TRIP.dest));
-  else if (R.plans.length) h += `<div class="label"><span>搭車（${R.plans.length} 種走法）</span><span>${R.time} 規劃</span></div><div class="list">${R.plans.map(tripCard).join("")}</div>`;
+  else if (R.plans.length) h += `<div class="label"><span>搭車（${R.plans.length} 種走法）</span><span>${esc(R.time)}</span></div><div class="list">${R.plans.map(tripCard).join("")}</div>`;
   else if (!R.skipped) {
     const hr = new Date().getHours(), late = hr >= 21 || hr < 6;
     h += `<div class="note">這個時間找不到大眾運輸的走法${late ? "（晚上可能已經收班，明天早上再查會有）" : "（目的地附近可能沒有公車、火車站）"}，下面有計程車和其他走法。</div>`;
@@ -540,6 +583,8 @@ function renderTripRes(box) {
   if (noBus && R.taxi && R.straight <= 80000) h += taxiCard(R, true);
   if (noBus && R.straight > 3000) h += `<div data-combo>${comboHtml()}</div>`;
   const alt = [];
+  // 1.13：搭車最快也超過 90 分鐘（例如中華醫事科大→安定要在善化等快 1 小時），也建議「搭到車站再叫車」
+  if (tripSlow(R)) alt.push(`<div data-combo>${comboHtml()}</div>`);
   if (!near && R.walk.min <= 40) alt.push(walkCard(R, false));
   if (!noBus && R.taxi && R.straight > WALK_NEAR && R.straight <= 80000) alt.push(taxiCard(R, false));
   alt.push(driveCard(R));
