@@ -2,7 +2,7 @@
 // 程式放 GitHub Pages（公開）；TDX 金鑰和常用資料只存在這支手機的 localStorage。
 // TDX 的資料 API 對瀏覽器預檢（OPTIONS）回 401、沒有 CORS 標頭，網頁不能自己查 → 由安卓外殼 BusBridge 代查（見 設計.md）。
 "use strict";
-const VERSION = "手機版 1.8";
+const VERSION = "手機版 1.9";
 const KEY = "busphone.v1";   // 同一個網域還有行事曆（calphone.v1）、之後的生活助手，名字別撞
 const IS_BETA = location.pathname.includes("/beta/");
 const KIND = {tra: "台鐵", thsr: "高鐵", metro: "捷運", bus: ""};   // 電腦版 favs 的 kind
@@ -111,7 +111,7 @@ function etaOf(e) {
     return {m, s: sec < 60 ? "now" : m <= 3 ? "soon" : "", t: sec < 60 ? "進站中" : `${m} 分`};
   }
   const nb = String(e.NextBusTime || "").slice(11, 16);
-  return {m: null, s: "off", t: nb ? `${ETA_STATUS[stat] || ""} 下一班約 ${nb}`.trim() : ETA_STATUS[stat] || "沒有即時資料"};
+  return {m: null, s: "off", st: stat, nb: nb || null, t: nb ? `${ETA_STATUS[stat] || ""} 下一班約 ${nb}`.trim() : ETA_STATUS[stat] || "沒有即時資料"};
 }
 
 // 同一站同一條路線有時有好幾筆（不同班次／業者）：有預估時間的優先、最快到的優先；先比子路線，再比方向
@@ -125,54 +125,111 @@ function favEta(f) {
   // 同一站同一條路線有第二筆預估（下一班）：電腦版卡片下面的「下一班 N 分」
   const n2 = mine[1]?.EstimateTime;
   if (e.m != null && n2 != null && !mine[1].StopStatus) e.nextM = Math.floor(n2 / 60);
+  // 1.9：照電腦版 busapi._fav_bus 用時刻表補 next／nextM／first／last；收班後 TDX 常常沒資料：時刻表末班過了就說「末班已過」
+  const si = schedInfo(f);
+  if (si) {
+    const nowM = new Date().getHours() * 60 + new Date().getMinutes();
+    const after = nowM + (e.m != null ? e.m + 2 : -1);
+    const nx = si.times.find(t => t > after);
+    e.next = nx != null ? si.about + minHm(nx) : null;
+    if (e.nextM == null && e.m != null && nx != null) e.nextM = nx - nowM;
+    e.first = minHm(si.times[0]); e.last = minHm(si.times[si.times.length - 1]);
+    if (e.m == null && e.s !== "now" && !e.nb && [undefined, null, 0, 1].includes(e.st) &&
+        nowM > si.times[si.times.length - 1] + (si.about ? 20 : 5)) { e.t = "末班車已過"; e.st = 3; }
+  }
   return e;
 }
 
-// ════════════ 時刻表補「下一班 hh:mm」（電腦版 _fav_bus：即時資料沒有分鐘數時才用；每條路線快取 6 小時） ════════════
-const SCHED = {};   // 「縣市|路線」→ {t, rows}
+// ════════════ 時刻表補「下一班約／首班／末班已過／明天首班」（電腦版 _fav_bus） ════════════
+// 1.9：TDX 免費金鑰每分鐘只能查 5 次，打開 App 時到站＋台鐵就用完了，時刻表一直撞上限查不到（11/29 使用者截圖：電腦版有「下一班約」手機版沒有）
+// → 每個常用算好「這一站每個星期幾的時刻」存手機（公開的時刻表，不是個人資料；busphone.sched），7 天才重查；撞上限照倒數秒數再查
+const SCHED = {};   // 「縣市|路線」→ {t, rows, stops}（路線頁用，只在記憶體）
 const WEEK = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const hmMin = s => +s.slice(0, 2) * 60 + +s.slice(3, 5);
+const SCH_KEY = "busphone.sched", SDAYS = 7 * 86400e3;
+const schKey = f => [f.city, f.route, f.stop, f.sub || "", f.dir ?? 0].join("|");
+let SCH = {};   // schKey → {t, about, days: {Monday: [分鐘…]…}}
+try { SCH = JSON.parse(localStorage.getItem(SCH_KEY) || "{}") || {}; } catch (e) { SCH = {}; }
+const schSave = () => { try { localStorage.setItem(SCH_KEY, JSON.stringify(SCH)); } catch (e) { /* 存不了就下次再查 */ } };
 
-// 這個常用今天在這一站、晚於現在的第一班（只用時刻表裡有這一站的；子路線先比 sub 再比方向）
-function schedNext(f) {
-  const rows = SCHED[f.city + "|" + f.route]?.rows;
-  if (!rows) return null;
-  const now = new Date(), nowM = now.getHours() * 60 + now.getMinutes(), wd = WEEK[now.getDay()];
+// 從 TDX 原始時刻表算這個常用每個星期幾在這一站的時刻（只用有這一站的；子路線先比 sub 再比方向）
+function schedBuild(f, rows, stops) {
   const subs = (f.sub && rows.filter(x => x.SubRouteUID === f.sub).length) ? rows.filter(x => x.SubRouteUID === f.sub)
     : rows.filter(x => (x.Direction ?? 0) === (f.dir ?? 0));
   // 台南等只有起點站發車時間：照電腦版 board_times，用「第幾站 × 2 分鐘」推估到這一站（標「約」）
-  const seq = ((f.sub && SCHED[f.city + "|" + f.route].stops?.find(x => x.SubRouteUID === f.sub)) ||
-    SCHED[f.city + "|" + f.route].stops?.find(x => (x.Direction ?? 0) === (f.dir ?? 0)))?.Stops || [];
+  const seq = ((f.sub && stops?.find(x => x.SubRouteUID === f.sub)) || stops?.find(x => (x.Direction ?? 0) === (f.dir ?? 0)))?.Stops || [];
   const idx = seq.findIndex(s => s.StopUID === f.stop || (f.name && s.StopName?.Zh_tw === f.name));
-  const exact = [], firsts = [];
-  for (const x of subs) for (const t of x.Timetables || []) {
-    if ((t.ServiceDay || {})[wd] === 0) continue;
-    const sts = t.StopTimes || [];
-    const s = sts.find(s => s.StopUID === f.stop);
-    const v = s && (s.ArrivalTime || s.DepartureTime), v0 = sts[0] && (sts[0].DepartureTime || sts[0].ArrivalTime);
-    if (v) exact.push(hmMin(v)); else if (v0) firsts.push(hmMin(v0));
+  const days = {};
+  let about = "";
+  for (const wd of WEEK) {
+    const exact = [], firsts = [];
+    for (const x of subs) for (const t of x.Timetables || []) {
+      if ((t.ServiceDay || {})[wd] === 0) continue;
+      const sts = t.StopTimes || [];
+      const s = sts.find(s => s.StopUID === f.stop);
+      const v = s && (s.ArrivalTime || s.DepartureTime), v0 = sts[0] && (sts[0].DepartureTime || sts[0].ArrivalTime);
+      if (v) exact.push(hmMin(v)); else if (v0) firsts.push(hmMin(v0));
+    }
+    let times = exact;
+    if (exact.length < firsts.length) {
+      if (idx < 0) { times = []; } else { times = firsts.map(t => t + idx * 2); if (idx) about = "約 "; }   // 找不到這一站就不猜
+    }
+    days[wd] = [...new Set(times.filter(t => t < 1440))].sort((a, b) => a - b);
   }
-  let times = exact, about = "";
-  if (exact.length < firsts.length) {
-    if (idx < 0) return null;   // 找不到這一站就不猜
-    times = firsts.map(t => t + idx * 2); about = idx ? "約 " : "";
-  }
-  const m = times.filter(t => t > nowM && t < 1440).sort((a, b) => a - b)[0];
-  return m == null ? null : about + String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
+  return {t: Date.now(), about, days};
 }
 
+// 今天的時刻 {times, about}；沒有就 null
+function schedInfo(f) {
+  const s = SCH[schKey(f)];
+  const times = s?.days?.[WEEK[new Date().getDay()]];
+  return times && times.length ? {times, about: s.about || ""} : null;
+}
+function schedNext(f) {   // 大卡片用：晚於現在的第一班
+  const si = schedInfo(f);
+  if (!si) return null;
+  const nowM = new Date().getHours() * 60 + new Date().getMinutes(), m = si.times.find(t => t > nowM);
+  return m == null ? null : si.about + minHm(m);
+}
+
+let schedBusy = false, schedTimer = null;
 async function refreshSched(favs) {
-  for (const f of favs) {
-    const k = f.city + "|" + f.route;
-    if (SCHED[k] && Date.now() - SCHED[k].t < 6 * 3600e3) continue;
-    if (favEta(f).m != null) continue;   // 有即時分鐘數就不用查
-    try {
-      const q = `?$filter=RouteName/Zh_tw eq '${f.route}'&$format=JSON`, nap = () => new Promise(r => setTimeout(r, 1500));
-      await nap();   // 查太快 TDX 會回 429
-      const rows = await tdx(busPath("Schedule", f.city) + q);
-      await nap();
-      SCHED[k] = {t: Date.now(), rows, stops: await tdx(busPath("StopOfRoute", f.city) + q)};
-    } catch (e) { SCHED[k] = {t: Date.now() - 5.5 * 3600e3, rows: null}; }   // 失敗半小時後再試
+  if (schedBusy) return;
+  schedBusy = true;
+  // 刪掉已經不在常用裡的
+  const keep = new Set(DB.data.favs.filter(f => f.t === "bus").map(schKey));
+  for (const k of Object.keys(SCH)) if (!keep.has(k)) delete SCH[k];
+  let changed = false;
+  const raw = {};   // 這一輪查到的原始時刻表（同一條路線好幾個常用只查一次）
+  try {
+    for (const f of favs) {
+      const s = SCH[schKey(f)];
+      if (s && Date.now() - s.t < SDAYS) continue;
+      const k = f.city + "|" + f.route;
+      try {
+        if (!raw[k]) {
+          const q = `?$filter=RouteName/Zh_tw eq '${f.route}'&$format=JSON`;
+          const rows = await tdx(busPath("Schedule", f.city) + q);
+          raw[k] = {rows, stops: await tdx(busPath("StopOfRoute", f.city) + q)};
+        }
+        // 同一條路線的常用（例如去程、回程兩個橘3）一起算，不用再查一次；算好馬上存，中途撞上限也不會白查
+        for (const g of favs) if (g.city + "|" + g.route === k) SCH[schKey(g)] = schedBuild(g, raw[k].rows || [], raw[k].stops);
+        schSave();
+        changed = true;
+      } catch (e) {
+        const s2 = busySecs(e);
+        if (s2) {   // 撞到上限：照倒數秒數（再多 3 秒）接著查，不要等半小時
+          clearTimeout(schedTimer);
+          schedTimer = setTimeout(() => refreshSched(DB.data.favs.filter(x => x.t === "bus" && x.city && x.stop)).then(renderFav), (s2 + 3) * 1000);
+          break;
+        }
+        SCH[schKey(f)] = {t: Date.now() - SDAYS + 3600e3, about: "", days: {}};   // 別的錯：1 小時後再試
+        changed = true;
+      }
+    }
+  } finally {
+    if (changed) schSave();
+    schedBusy = false;
   }
 }
 
@@ -561,12 +618,15 @@ function greet() {
 }
 
 // 公車卡片下面那一行：有分鐘數→下一班 N 分；沒有→時刻表的下一班
+// 1.9：照電腦版 busThen（下一班 N 分／下一班 hh:mm／明天首班／首班／下一班約）
 function busThen(f, e) {
-  if (e.m != null) return e.nextM != null ? `下一班 ${e.nextM} 分` : "";
-  const nx = schedNext(f);
-  if (nx) return `下一班 ${nx}`;
-  const nb = String(e.t).match(/下一班約 (\d\d:\d\d)/);
-  return nb ? `下一班約 ${nb[1]}` : "";
+  if (e.m != null || e.s === "now") return e.nextM != null ? `下一班 ${e.nextM} 分` : (e.next ? `下一班 ${e.next}` : "");
+  if (e.nb) return `下一班 ${e.nb}`;
+  const t = new Date().toTimeString().slice(0, 5);
+  if (e.first && (e.st === 3 || (e.last && t > e.last))) return `明天首班 ${e.first}`;
+  if (e.first && t < e.first) return `首班 ${e.first}`;
+  if (e.next) return `下一班約 ${e.next}`;
+  return "";
 }
 
 function favCard(f, i) {
@@ -622,7 +682,7 @@ function hintHtml() {
   } else {
     big = `<div class="big word">${esc(offWord(e.t))}</div>`;
     const nx = schedNext(x);
-    if (/末班/.test(e.t)) msg = "今天的車都開走了";
+    if (/末班/.test(e.t)) msg = `今天的車都開走了${e.first ? `，明天首班 ${e.first}` : ""}`;
     else if (/未營運/.test(e.t)) msg = "今天沒有營運";
     else if (/尚未發車/.test(e.t)) msg = nx ? `下一班還沒從起點發車，時刻表推算約 ${nx} 到，走過去 ${walk} 分鐘` : "下一班還沒從起點發車，發車後就會顯示幾分到";
     else if (nx) msg = `下一班約 ${nx}（時刻表推算），走過去 ${walk} 分鐘`;
