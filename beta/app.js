@@ -2,7 +2,7 @@
 // 程式放 GitHub Pages（公開）；TDX 金鑰和常用資料只存在這支手機的 localStorage。
 // TDX 的資料 API 對瀏覽器預檢（OPTIONS）回 401、沒有 CORS 標頭，網頁不能自己查 → 由安卓外殼 BusBridge 代查（見 設計.md）。
 "use strict";
-const VERSION = "手機版 1.11";
+const VERSION = "手機版 1.12";
 const KEY = "busphone.v1";   // 同一個網域還有行事曆（calphone.v1）、之後的生活助手，名字別撞
 const IS_BETA = location.pathname.includes("/beta/");
 const KIND = {tra: "台鐵", thsr: "高鐵", metro: "捷運", bus: ""};   // 電腦版 favs 的 kind
@@ -146,9 +146,10 @@ function favEta(f) {
 const SCHED = {};   // 「縣市|路線」→ {t, rows, stops}（路線頁用，只在記憶體）
 const WEEK = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const hmMin = s => +s.slice(0, 2) * 60 + +s.slice(3, 5);
-const SCH_KEY = "busphone.sched", SDAYS = 7 * 86400e3;
+const SCH_KEY = "busphone.sched2", SDAYS = 7 * 86400e3;
 const schKey = f => [f.city, f.route, f.stop, f.sub || "", f.dir ?? 0].join("|");
 let SCH = {};   // schKey → {t, about, days: {Monday: [分鐘…]…}}
+try { localStorage.removeItem("busphone.sched"); } catch (e) { /* 舊的 1.9～1.11 記錄 */ }
 try { SCH = JSON.parse(localStorage.getItem(SCH_KEY) || "{}") || {}; } catch (e) { SCH = {}; }
 const schSave = () => { try { localStorage.setItem(SCH_KEY, JSON.stringify(SCH)); } catch (e) { /* 存不了就下次再查 */ } };
 
@@ -198,7 +199,9 @@ function schedNote() {
   if (!fs.length) return "";
   const ok = fs.filter(f => SCH[schKey(f)] && !SCH[schKey(f)].err).length;
   const err = fs.map(f => SCH[schKey(f)]?.err).find(Boolean);
-  if (ok === fs.length) return "";
+  // 查到了但這一站今天沒有任何時刻（找不到這一站）也寫出來
+  const empty = fs.filter(f => SCH[schKey(f)] && !SCH[schKey(f)].err && !Object.values(SCH[schKey(f)].days || {}).some(a => a.length));
+  if (ok === fs.length) return empty.length ? `<div class="upd">時刻表裡找不到這一站：${empty.map(f => esc(f.route)).join("、")}・${esc(VERSION)}</div>` : "";
   return `<div class="upd">時刻表：補好 ${ok}／${fs.length} 條${err ? `（${esc(err)}，5 分鐘後再查）` : schedBusy ? "，查詢中…" : "，等一下會自動補"}・${esc(VERSION)}</div>`;
 }
 // 還有常用公車沒有時刻表（或過期）
