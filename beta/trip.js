@@ -131,7 +131,7 @@ function pickPlans(rs) {
 }
 const p2 = n => String(n).padStart(2, "0");
 const isoMin = t => `${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())}T${p2(t.getHours())}:${p2(t.getMinutes())}`;
-async function plans(o, d, when, all, again) {   // when：幾點出發（Date，不給＝現在＋1 分；問 AI 會給）；all：不挑、全部方案（問 AI 最晚一班用）
+async function plans(o, d, when, all, again, tries = 0) {   // when：幾點出發（Date，不給＝現在＋1 分；問 AI 會給）；all：不挑、全部方案（問 AI 最晚一班用）
   const t = when || new Date(Date.now() + 60e3), dep = isoMin(t) + ":00", t0 = Date.now();
   const q = `origin=${o.lat.toFixed(6)},${o.lon.toFixed(6)}&destination=${d.lat.toFixed(6)},${d.lon.toFixed(6)}&gc=0.5&top=5&transit=3,4,5,6` +
     `&transfer_time=5,60&first_mile_mode=0&first_mile_time=15&last_mile_mode=0&last_mile_time=15&depart=${dep}`;
@@ -149,7 +149,10 @@ async function plans(o, d, when, all, again) {   // when：幾點出發（Date�
   // TDX 偶爾混進已經開走的車（電腦版 11/20 碰過）：濾掉出發比查詢時間早的；全部都是才照原樣給
   const now = isoMin(new Date(t.getTime() - 60e3));
   const ok = rs.filter(r => r.start.slice(0, 16) >= now);
-  return all ? (ok.length ? ok : rs) : pickPlans(ok.length ? ok : rs);
+  if (all) return ok.length ? ok : rs;
+  // 1.14：TDX 的出發時間有十幾分誤差（11/30 查 11:20 回 11:09 出門那班）→ 全部都比出發時間早，就往後挪 10 分鐘再查（最多 2 次），不再顯示已經開走的
+  if (!ok.length && rs.length) return tries < 2 ? plans(o, d, new Date(t.getTime() + 10 * 60e3), all, again, tries + 1) : [];
+  return pickPlans(ok);
 }
 
 // ════════════ 1.8（2026-11-28）：出門倒數、搭到車站再叫車、停車場（照電腦版 openTrip／trip.py，TDX 由 App 代查）════════════
