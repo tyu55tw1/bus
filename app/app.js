@@ -2,7 +2,7 @@
 // 程式放 GitHub Pages（公開）；TDX 金鑰和常用資料只存在這支手機的 localStorage。
 // TDX 的資料 API 對瀏覽器預檢（OPTIONS）回 401、沒有 CORS 標頭，網頁不能自己查 → 由安卓外殼 BusBridge 代查（見 設計.md）。
 "use strict";
-const VERSION = "手機版 1.10";
+const VERSION = "手機版 1.11";
 const KEY = "busphone.v1";   // 同一個網域還有行事曆（calphone.v1）、之後的生活助手，名字別撞
 const IS_BETA = location.pathname.includes("/beta/");
 const KIND = {tra: "台鐵", thsr: "高鐵", metro: "捷運", bus: ""};   // 電腦版 favs 的 kind
@@ -192,6 +192,15 @@ function schedNext(f) {   // 大卡片用：晚於現在的第一班
   return m == null ? null : si.about + minHm(m);
 }
 
+// 常用最下面的時刻表狀態（1.11：手機上補不起來時看得出卡在哪）
+function schedNote() {
+  const fs = DB.data.favs.filter(f => f.t === "bus" && f.city && f.stop);
+  if (!fs.length) return "";
+  const ok = fs.filter(f => SCH[schKey(f)] && !SCH[schKey(f)].err).length;
+  const err = fs.map(f => SCH[schKey(f)]?.err).find(Boolean);
+  if (ok === fs.length) return "";
+  return `<div class="upd">時刻表：補好 ${ok}／${fs.length} 條${err ? `（${esc(err)}，5 分鐘後再查）` : schedBusy ? "，查詢中…" : "，等一下會自動補"}・${esc(VERSION)}</div>`;
+}
 // 還有常用公車沒有時刻表（或過期）
 function schedPending() {
   return DB.data.favs.some(f => f.t === "bus" && f.city && f.stop && !(SCH[schKey(f)] && Date.now() - SCH[schKey(f)].t < SDAYS));
@@ -227,7 +236,8 @@ async function refreshSched(favs) {
           schedTimer = setTimeout(() => refreshSched(DB.data.favs.filter(x => x.t === "bus" && x.city && x.stop)).then(renderFav), (s2 + 3) * 1000);
           break;
         }
-        SCH[schKey(f)] = {t: Date.now() - SDAYS + 3600e3, about: "", days: {}};   // 別的錯：1 小時後再試
+        // 別的錯（查太久、網路斷）：5 分鐘後再試，原因顯示在常用最下面（1.11）
+        SCH[schKey(f)] = {t: Date.now() - SDAYS + 300e3, about: "", days: {}, err: String(e.message || e).slice(0, 40)};
         changed = true;
       }
     }
@@ -725,7 +735,7 @@ function renderFav() {
   body.innerHTML = whereHtml() + `<div id="hint-box">${hintHtml()}</div>
     <div class="label"><span>我的站牌</span><span id="fav-age">${LIVE.t ? UI.ago(LIVE.t.getTime()) : ""}</span></div>${note}
     <div class="list${LIVE.err ? " stale" : ""}" id="fav-list">${D.favs.map(favCard).join("")}</div>
-    <div class="upd">往下拉可以重新整理・每 30 秒自動更新・長按公車可以設快到提醒</div>`;
+    <div class="upd">往下拉可以重新整理・每 30 秒自動更新・長按公車可以設快到提醒</div>${schedNote()}`;
 }
 
 // 長按公車卡片（0.55 秒）→ 快到提醒；放開前手指移動（捲動）就取消（電腦版 bindFav）
