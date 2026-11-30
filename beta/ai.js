@@ -506,7 +506,7 @@ function aiBtn(j) {
   const b = AI.msgs[AI.msgs.length - 1]?.btns?.[j];
   if (!b) return;
   if (b.say) return aiAsk(b.say, b.show);
-  if (b.go) { showPlan(); tripGo(b.go); }   // 1.4：想去哪在查路線分頁的「路線規劃」
+  if (b.go) tripGo(b.go);   // 1.15：直接開行程結果頁（返回回到問 AI）
   if (b.route) openRoute(b.route.city, b.route.route, b.route.dir, b.route.stop, b.route.sub, "問 AI");
 }
 
