@@ -2,7 +2,7 @@
 // 程式放 GitHub Pages（公開）；TDX 金鑰和常用資料只存在這支手機的 localStorage。
 // TDX 的資料 API 對瀏覽器預檢（OPTIONS）回 401、沒有 CORS 標頭，網頁不能自己查 → 由安卓外殼 BusBridge 代查（見 設計.md）。
 "use strict";
-const VERSION = "手機版 1.16";
+const VERSION = "手機版 1.17";
 const KEY = "busphone.v1";   // 同一個網域還有行事曆（calphone.v1）、之後的生活助手，名字別撞
 const IS_BETA = location.pathname.includes("/beta/");
 const KIND = {tra: "台鐵", thsr: "高鐵", metro: "捷運", bus: ""};   // 電腦版 favs 的 kind
@@ -186,6 +186,13 @@ function etaOf(e) {
     return {m, s: sec < 60 ? "now" : m <= 3 ? "soon" : "", t: sec < 60 ? "進站中" : `${m} 分`};
   }
   const nb = String(e.NextBusTime || "").slice(11, 16);
+  // 1.17（2026-12-03 使用者截圖：附近、路線頁整排「未發車」）：台南 TDX 未發車（StopStatus 1）常常還是附 EstimateTime（照班表推的）
+  // → 顯示出來；m 仍是 null（車還沒出發，不拿來算出門倒數、快到提醒）
+  if (stat === 1 && sec != null && !nb) {
+    const mm = Math.round(sec / 60), at = new Date(Date.now() + sec * 1000);
+    return {m: null, s: "off", st: stat, est: mm, nb: null,
+      t: `未發車・約 ${mm <= 60 ? mm + " 分" : String(at.getHours()).padStart(2, "0") + ":" + String(at.getMinutes()).padStart(2, "0")}`};
+  }
   return {m: null, s: "off", st: stat, nb: nb || null, t: nb ? `${ETA_STATUS[stat] || ""} 下一班約 ${nb}`.trim() : ETA_STATUS[stat] || "沒有即時資料"};
 }
 
@@ -699,6 +706,7 @@ const badge = (r, size = "") => `<span class="badge ${badgeCls(r)} ${size}">${es
 // 狀態文字縮短：「尚未發車 下一班約 05:50」→「未發車」
 function offWord(t) {
   t = String(t || "");
+  if (/^未發車・約/.test(t)) return t;   // 1.17：未發車但有預估時間，整句留著（不要切成 5 個字）
   return /末班/.test(t) ? "末班已過" : /尚未發車/.test(t) ? "未發車" : /未營運/.test(t) ? "今日停駛" : /交管/.test(t) ? "不停靠" : /暫無|沒有/.test(t) ? "暫無資料" : t.slice(0, 5);
 }
 function etaHtml(e, then, cls = "") {
