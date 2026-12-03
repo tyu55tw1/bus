@@ -2,7 +2,7 @@
 // 程式放 GitHub Pages（公開）；TDX 金鑰和常用資料只存在這支手機的 localStorage。
 // TDX 的資料 API 對瀏覽器預檢（OPTIONS）回 401、沒有 CORS 標頭，網頁不能自己查 → 由安卓外殼 BusBridge 代查（見 設計.md）。
 "use strict";
-const VERSION = "手機版 1.18";
+const VERSION = "手機版 1.19";
 const KEY = "busphone.v1";   // 同一個網域還有行事曆（calphone.v1）、之後的生活助手，名字別撞
 const IS_BETA = location.pathname.includes("/beta/");
 const KIND = {tra: "台鐵", thsr: "高鐵", metro: "捷運", bus: ""};   // 電腦版 favs 的 kind
@@ -189,7 +189,10 @@ function etaOf(e) {
   // 1.17（2026-12-03 使用者截圖：附近、路線頁整排「未發車」）：台南 TDX 未發車（StopStatus 1）常常還是附 EstimateTime（照班表推的）
   // → 顯示出來；m 仍是 null（車還沒出發，不拿來算出門倒數、快到提醒）
   // 1.18（同天使用者截圖：橘7 安定區公所還是只有「未發車」）：那一筆是「未發車＋NextBusTime 16:10」→ 用下一班時間，不要被 offWord 縮成「未發車」
-  if (stat === 1 && nb) return {m: null, s: "off", st: stat, nb, t: `未發車・約 ${nb}`};
+  if (stat === 1 && nb) {
+    const d = new Date(e.NextBusTime), est = isNaN(d) ? null : Math.max(0, Math.round((d - Date.now()) / 60e3));
+    return {m: null, s: "off", st: stat, nb, est, t: `未發車・約 ${nb}`};
+  }
   if (stat === 1 && sec != null) {
     const mm = Math.round(sec / 60), at = new Date(Date.now() + sec * 1000);
     return {m: null, s: "off", st: stat, est: mm, nb: null,
@@ -404,7 +407,8 @@ async function findNear(home) {
       let g = groups.find(x => x.name === s.name && Math.abs(x.m - s.m) < 150);
       if (!g) groups.push(g = {name: s.name, m: s.m, buses: {}});
       for (const e of eta[s.uid] || []) {
-        const k = (e.RouteName?.Zh_tw ?? "") + "|" + (e.Direction ?? 0);
+        // 1.19：台南方向常是 255（不明）→ 去回程會撞成同一個 key、只留一個（使用者截圖橘3 顯示成對向的 16:11）→ 有子路線就用子路線分
+        const k = (e.RouteName?.Zh_tw ?? "") + "|" + (e.Direction === 255 && e.SubRouteUID ? e.SubRouteUID : e.Direction ?? 0);
         const v = etaOf(e);
         const old = g.buses[k];
         if (!old || (v.m != null && (old.m == null || v.m < old.m)))
@@ -414,6 +418,7 @@ async function findNear(home) {
     NEAR.groups = groups.filter(g => Object.keys(g.buses).length).slice(0, 12);
     await routeEnds(NEAR.groups.flatMap(g => Object.values(g.buses)));
     NEAR.t = new Date();
+    nearSubEnds(NEAR.groups, 0);   // 背後補「往哪裡」，不等
   } catch (e) {
     NEAR.err = e.message;
   }
@@ -435,7 +440,32 @@ async function routeEnds(buses) {
   }
   buses.forEach(b => {
     const e = ENDS[b.city + "|" + b.route];
-    b.to = e ? (b.dir === 1 ? e[0] : e[1]) || "" : "";
+    b.to = SUBEND[b.sub] || (e && b.dir !== 255 ? (b.dir === 1 ? e[0] : e[1]) || "" : "");
+  });
+}
+// 1.19：「往哪裡」照這個站牌的子路線最後一站（路線站序有存手機 7 天）；方向 255 時路線兩端分不出去回，原本會寫「往 和順、臺南」這種兩端
+const SUBEND = {};   // SubRouteUID → 最後一站
+async function subEnds(buses) {
+  let ch = false, fail = false;
+  const need = {};
+  buses.forEach(b => { if (b.sub && !SUBEND[b.sub]) need[b.city + "|" + b.route] = [b.city, b.route]; });
+  for (const [city, route] of Object.values(need)) {
+    try {
+      for (const r of await tdx(busPath("StopOfRoute", city) + "?" + routeQ(route))) {
+        const last = (r.Stops || [])[r.Stops.length - 1]?.StopName?.Zh_tw;
+        if (r.SubRouteUID && last) SUBEND[r.SubRouteUID] = last;
+      }
+    } catch (e) { fail = true; break; }   // 查太頻繁：先停，等一下再補
+  }
+  buses.forEach(b => { if (SUBEND[b.sub] && b.to !== SUBEND[b.sub]) { b.to = SUBEND[b.sub]; ch = true; } });
+  return {ch, fail};
+}
+// 附近查完 TDX 每分鐘次數常常剛好用完 → 補不到就 30 秒後再補，最多 3 次（換了位置／範圍就不補舊的）
+function nearSubEnds(gs, n) {
+  subEnds(gs.flatMap(g => Object.values(g.buses))).then(({ch, fail}) => {
+    if (NEAR.groups !== gs) return;
+    if (ch) renderNear();
+    if (fail && n < 3) setTimeout(() => nearSubEnds(gs, n + 1), 30000);
   });
 }
 
@@ -453,7 +483,9 @@ function toggleFav(g, b) {
 }
 
 // 畫面照電腦版 renderNear／nearStopsHtml／openStop（站牌卡片 → 推進站牌頁）
-const nearBuses = g => Object.entries(g.buses).sort(([, a], [, b]) => (a.m == null) - (b.m == null) || (a.m ?? 0) - (b.m ?? 0) || a.route.localeCompare(b.route, "zh-Hant"));
+// 1.19：未發車但有預估（est）也照時間排，排在有即時分鐘的後面
+const nearBuses = g => Object.entries(g.buses).sort(([, a], [, b]) => (a.m == null) - (b.m == null) || (a.m ?? 0) - (b.m ?? 0) ||
+  (a.est == null) - (b.est == null) || (a.est ?? 0) - (b.est ?? 0) || a.route.localeCompare(b.route, "zh-Hant"));
 function renderNear() {
   const body = $("#near-body");
   if (!body) return;
