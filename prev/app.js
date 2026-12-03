@@ -2,7 +2,7 @@
 // 程式放 GitHub Pages（公開）；TDX 金鑰和常用資料只存在這支手機的 localStorage。
 // TDX 的資料 API 對瀏覽器預檢（OPTIONS）回 401、沒有 CORS 標頭，網頁不能自己查 → 由安卓外殼 BusBridge 代查（見 設計.md）。
 "use strict";
-const VERSION = "手機版 1.14";
+const VERSION = "手機版 1.15";
 const KEY = "busphone.v1";   // 同一個網域還有行事曆（calphone.v1）、之後的生活助手，名字別撞
 const IS_BETA = location.pathname.includes("/beta/");
 const KIND = {tra: "台鐵", thsr: "高鐵", metro: "捷運", bus: ""};   // 電腦版 favs 的 kind
@@ -548,12 +548,13 @@ function renderSearch() {
       <div id="rt-box"><div class="row" style="margin-bottom:10px"><button class="chip press" data-act="rtcity" aria-pressed="true" id="rt-city"></button><span class="small muted">點這裡換縣市</span></div>
         <div class="field">${icon("search")}<input type="search" id="rt-q" placeholder="打號碼或名字，例如：綠、紅3、藍幹" aria-label="搜尋路線" autocomplete="off"></div>
         <div id="rt-res"></div></div>
-      <div id="trip-box" hidden></div>`;
+      <div id="plan-box" hidden></div>`;
     $("#rt-q").value = RT.q;
   }
   const plan = RT.mode === "plan";
   body.querySelectorAll("[data-act=smode]").forEach(b => b.setAttribute("aria-pressed", (b.dataset.m === "plan") === plan));
-  $("#rt-box").hidden = plan; $("#trip-box").hidden = !plan;
+  $("#rt-box").hidden = plan; $("#plan-box").hidden = !plan;
+  if (plan) renderPlan();   // 1.15 trip.js：照電腦版的 A 到 B 表單
   $("#rt-city").textContent = cityName(RT.city) + " ▾";
   let h = "";
   if (RT.busy) h += `<div class="cap"><span class="spin"></span>讀路線清單…</div>`;
@@ -901,11 +902,10 @@ function openRemind(f) {
     <div class="scroll"><div id="remind-box"></div></div>`, {onPop: () => { RM.open = false; renderFav(); renderSet(); }});
   renderRemind();
 }
-// 想去哪＝查路線分頁的「路線規劃（A 到 B）」
+// 想去哪（1.15 照電腦版 openWhere：常用頁「想去哪？」打開的推進頁；查路線分頁的「路線規劃」是另一個 A 到 B 表單）
 function showPlan() {
-  while (UI.topScreen() && !UI.topScreen().classList.contains("base")) UI.pop(true);
-  RT.mode = "plan";
-  TABS.show("search");
+  if (!$("#trip-box")) UI.push(`<header class="top"><button class="back">${icon("back")}常用</button><h1 class="center">想去哪？</h1><span style="width:60px"></span></header>
+    <div class="scroll"><div id="trip-box"></div></div>`, {onPop: () => { TRIP.cands = null; TRIP.err = ""; }});
   renderTrip();
   setTimeout(() => $("#tp-q")?.focus(), 50);
 }
@@ -1024,6 +1024,13 @@ document.addEventListener("click", async ev => {
   if (act === "tpick") { const p = TRIP.cands?.[+b.dataset.i]; return p && tripGo(p); }
   if (act === "tsave") return savePlace();
   if (act === "tpark") return loadPark();
+  // 路線規劃 A 到 B（trip.js，1.15）
+  if (act === "ppick") return planPick(b.dataset.p);
+  if (act === "pswap") { [PLAN.o, PLAN.d] = [PLAN.d, PLAN.o]; PLAN.res = null; PLAN.err = null; return renderPlan(); }
+  if (act === "pmode") return planMode(+b.dataset.m);
+  if (act === "ppref") { PLAN.pref = b.dataset.p; return renderPlan(); }
+  if (act === "pnow") { PLAN.when = ""; return renderPlan(); }
+  if (act === "pgo") return runPlan();
   // 火車（rail.js）
   if (act === "rmode") return railMode(b.dataset.m);
   if (act === "rswap") { const r = railSet().rail[RAIL.mode]; [r.o, r.d] = [r.d, r.o]; save(); return renderRail(); }
@@ -1055,6 +1062,7 @@ document.addEventListener("change", ev => {
   const id = ev.target.id;
   if (id === "rl-after") { RAIL.after = ev.target.value; renderRail(); }
   if (id === "tp-when") tripSetWhen(ev.target.value);   // 1.13 想去哪指定出發時間
+  if (id === "pl-when") { PLAN.when = ev.target.value; renderPlan(); }   // 1.15 路線規劃出發時間
 });
 document.addEventListener("keydown", ev => {
   if (ev.key !== "Enter") return;

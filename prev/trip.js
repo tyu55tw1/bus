@@ -112,11 +112,12 @@ function parseRoute(r) {
       min: Math.round((s.travelSummary?.duration || 0) / 60), m: Math.round(s.travelSummary?.length || 0),
       from: s.departure?.place?.name || "", to: s.arrival?.place?.name || ""};
   });
+  const fare = [r.price, r.fare, r.total_price].find(v => typeof v === "number" && v > 0);
   const ride = legs.filter(l => l.kind !== "walk" && l.kind !== "wait");
   // 第一段要搭的車、在那之前要走幾分鐘（電腦版 trip._first_ride）：出門倒數用
   const fi = legs.indexOf(ride[0]), first = ride[0] || null;
   const before = legs.slice(0, Math.max(fi, 0)).filter(l => l.kind === "walk").reduce((a, l) => a + l.min, 0);
-  return {start: r.start_time, end: r.end_time, min: Math.round((r.travel_time || 0) / 60), legs, first, before,
+  return {fare: fare ?? null, start: r.start_time, end: r.end_time, min: Math.round((r.travel_time || 0) / 60), legs, first, before,
     transfers: Number.isInteger(r.transfers) ? r.transfers : Math.max(ride.length - 1, 0),
     walk: legs.filter(l => l.kind === "walk").reduce((a, l) => a + l.min, 0),
     summary: ride.map(l => `${l.emoji} ${l.line && !l.line.includes(l.label) ? l.label + " " + l.line : l.line || l.label}`).join(" ➜ ") || "🚶 走路"};
@@ -131,15 +132,16 @@ function pickPlans(rs) {
 }
 const p2 = n => String(n).padStart(2, "0");
 const isoMin = t => `${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())}T${p2(t.getHours())}:${p2(t.getMinutes())}`;
-async function plans(o, d, when, all, again, tries = 0) {   // when：幾點出發（Date，不給＝現在＋1 分；問 AI 會給）；all：不挑、全部方案（問 AI 最晚一班用）
+async function plans(o, d, when, all, again, tries = 0, opt = {}) {   // 1.15 opt：{modes, gc} 路線規劃 A 到 B 的搭什麼／偏好；all === "list"：挪過時間後全部給、不挑
+    // when：幾點出發（Date，不給＝現在＋1 分；問 AI 會給）；all：不挑、全部方案（問 AI 最晚一班用）
   const t = when || new Date(Date.now() + 60e3), dep = isoMin(t) + ":00", t0 = Date.now();
-  const q = `origin=${o.lat.toFixed(6)},${o.lon.toFixed(6)}&destination=${d.lat.toFixed(6)},${d.lon.toFixed(6)}&gc=0.5&top=5&transit=3,4,5,6` +
+  const q = `origin=${o.lat.toFixed(6)},${o.lon.toFixed(6)}&destination=${d.lat.toFixed(6)},${d.lon.toFixed(6)}&gc=${opt.gc ?? 0.5}&top=5&transit=${(opt.modes || [3, 4, 5, 6]).join(",")}` +
     `&transfer_time=5,60&first_mile_mode=0&first_mile_time=15&last_mile_mode=0&last_mile_time=15&depart=${dep}`;
   let j;
   try { j = await tdx("maas/routing?" + q); } catch (e) {
     if (/HTTP (Error )?40[04]/.test(e.message)) {   // 40001：這兩個地點之間查不到大眾運輸
       // 1.8：429 排隊等太久，查詢的出發時間已經過了（TDX 20001 也是 400，外殼分不出來）→ 用現在的時間重查一次
-      if (!again && t.getTime() - Date.now() < 15e3 && Date.now() - t0 > 40e3) return plans(o, d, when && when > new Date() ? when : null, all, true);
+      if (!again && t.getTime() - Date.now() < 15e3 && Date.now() - t0 > 40e3) return plans(o, d, when && when > new Date() ? when : null, all, true, 0, opt);
       return [];
     }
     throw e;
@@ -149,10 +151,10 @@ async function plans(o, d, when, all, again, tries = 0) {   // when：幾點出�
   // TDX 偶爾混進已經開走的車（電腦版 11/20 碰過）：濾掉出發比查詢時間早的；全部都是才照原樣給
   const now = isoMin(new Date(t.getTime() - 60e3));
   const ok = rs.filter(r => r.start.slice(0, 16) >= now);
-  if (all) return ok.length ? ok : rs;
+  if (all === true) return ok.length ? ok : rs;
   // 1.14：TDX 的出發時間有十幾分誤差（11/30 查 11:20 回 11:09 出門那班）→ 全部都比出發時間早，就往後挪 10 分鐘再查（最多 2 次），不再顯示已經開走的
-  if (!ok.length && rs.length) return tries < 2 ? plans(o, d, new Date(t.getTime() + 10 * 60e3), all, again, tries + 1) : [];
-  return pickPlans(ok);
+  if (!ok.length && rs.length) return tries < 2 ? plans(o, d, new Date(t.getTime() + 10 * 60e3), all, again, tries + 1, opt) : [];
+  return all === "list" ? ok : pickPlans(ok);
 }
 
 // ════════════ 1.8（2026-11-28）：出門倒數、搭到車站再叫車、停車場（照電腦版 openTrip／trip.py，TDX 由 App 代查）════════════
@@ -600,4 +602,98 @@ function renderTripRes(box) {
 function renderTrip() {
   const w = $("#trip-box"); if (w) renderWhere(w);
   const r = $("#trip-res"); if (r) renderTripRes(r);
+}
+
+// ════════════ 1.15（2026-11-30）：查路線分頁的「路線規劃（A 到 B）」照電腦版 renderPlan／planCard／runPlan ════════════
+// 起點、終點、搭什麼（高鐵／台鐵／公車／捷運）、偏好（最快／平衡／最省錢＝TDX gc 1／0.5／0）、出發時間；結果照抵達時間排，最佳＋其他 2 個
+const PLAN = {o: null, d: null, modes: [3, 4, 5, 6], pref: "平衡", when: "", res: null, err: null, busy: false};
+const PMODES = [[3, "高鐵"], [4, "台鐵"], [5, "公車"], [6, "捷運"]], PGC = {"最快": 1, "平衡": 0.5, "最省錢": 0};
+function planMode(m) {
+  PLAN.modes = PLAN.modes.includes(m) ? PLAN.modes.filter(x => x !== m) : PLAN.modes.concat(m);
+  if (!PLAN.modes.length) { PLAN.modes = [m]; toast("至少要選一種"); }
+  renderPlan();
+}
+function renderPlan() {
+  const box = $("#plan-box"); if (!box || box.hidden) return;
+  const pl = p => p ? esc(p.q && p.q !== p.name ? p.q : p.name) : "點這裡選";
+  box.innerHTML = `<div class="pickrow"><button class="pickbtn press" data-act="ppick" data-p="o"><span>起點</span><b>${pl(PLAN.o)}</b></button>
+      <button class="swapbtn press" data-act="pswap" aria-label="起訖點對調">${icon("swap")}</button>
+      <button class="pickbtn press" data-act="ppick" data-p="d"><span>終點</span><b>${pl(PLAN.d)}</b></button></div>
+    <div class="label"><span>搭什麼</span></div>
+    <div class="chips">${PMODES.map(([m, t]) => `<button class="chip press" aria-pressed="${PLAN.modes.includes(m)}" data-act="pmode" data-m="${m}">${t}</button>`).join("")}</div>
+    <div class="label"><span>偏好</span></div>
+    <div class="seg">${Object.keys(PGC).map(p => `<button aria-pressed="${PLAN.pref === p}" data-act="ppref" data-p="${p}">${p}</button>`).join("")}</div>
+    <div class="label"><span>出發時間</span></div>
+    <div class="chips"><button class="chip press" aria-pressed="${!PLAN.when}" data-act="pnow">現在</button>
+      <label class="chip pick" aria-pressed="${!!PLAN.when}">${PLAN.when ? esc(PLAN.when.slice(5).replace("-", "/").replace("T", " ")) : "指定時間"}<input type="datetime-local" id="pl-when" value="${esc(PLAN.when)}" aria-label="出發時間"></label></div>
+    <button class="btn block press" data-act="pgo" style="margin-top:16px"${PLAN.o && PLAN.d && !PLAN.busy ? "" : " disabled"}>${PLAN.busy ? '<span class="spin"></span>規劃中…' : "規劃路線"}</button>
+    <div>${planResHtml()}</div>`;
+}
+function planCard(r, label) {
+  return `<div class="card plan">${label ? `<span class="tag">${label}</span>` : ""}<div class="tm">${hm(r.start)} → ${hm(r.end)}</div>
+    <div class="s">${fmtMin(r.min)}・轉乘 ${r.transfers} 次${r.fare ? `・約 ${r.fare} 元` : ""}</div><div style="font-weight:700;margin:4px 0">${esc(r.summary)}</div>${r.legs.map(legHtml).join("")}</div>`;
+}
+function planResHtml() {
+  const R = PLAN.res;
+  if (PLAN.err) return `<div style="margin-top:12px">${errBox("plan", PLAN.err, runPlan)}</div>`;
+  if (!R) return `<div class="cap" style="margin-top:14px">選好起點和終點後按「規劃路線」。用的是交通部 TDX 的路線規劃。</div>`;
+  const maps = gmaps(R.o, R.d, "transit");
+  if (!R.best) return `<div class="note" style="margin-top:12px">找不到大眾運輸的走法。<a href="${maps}" target="_blank" rel="noopener">改用 Google 地圖看 ↗</a></div>`;
+  return `<div class="label"><span>最快到</span></div>${planCard(R.best, "最佳")}
+    ${R.others.length ? `<div class="label"><span>其他走法</span></div><div class="list">${R.others.map(r => planCard(r)).join("")}</div>` : ""}
+    <div class="cap"><a href="${maps}" target="_blank" rel="noopener">在 Google 地圖打開 ↗</a></div>`;
+}
+async function runPlan() {
+  const {o, d} = PLAN;
+  if (!o || !d || PLAN.busy) return;
+  PLAN.busy = true; PLAN.err = null; renderPlan();
+  try {
+    if (!window.BusBridge?.ver) throw new Error("要先更新公車 App 到 1.3 版（我的助手「📱 主畫面小工具」下載）");
+    const w = PLAN.when && new Date(PLAN.when).getTime() > Date.now() + 60e3 ? new Date(PLAN.when) : null;   // TDX 不收過去的時間
+    const rs = await plans(o, d, w, "list", false, 0, {modes: PLAN.modes, gc: PGC[PLAN.pref]});
+    rs.sort((a, b) => (a.end + "|" + a.start).localeCompare(b.end + "|" + b.start));
+    PLAN.res = {o, d, best: rs[0] || null, others: rs.slice(1, 3)};
+    planRemember(o); planRemember(d);
+  } catch (e) { PLAN.err = e; PLAN.res = null; }
+  PLAN.busy = false;
+  renderPlan();
+}
+// 起點／終點抽屜（電腦版 pickPlace：📍 我的位置、🏠 家、最近用過、打字搜尋）；最近用過只存在這支手機
+function planRemember(p) {
+  if (!p || p.gps || p.mine || !p.q) return;
+  const R = (Array.isArray(DB.data.planRecent) ? DB.data.planRecent : []).filter(x => x.q !== p.q);
+  DB.data.planRecent = [{q: p.q, name: p.name, lat: p.lat, lon: p.lon}, ...R].slice(0, 4);
+  save();
+}
+function planPick(w) {
+  const D = DB.data, rec = (Array.isArray(D.planRecent) ? D.planRecent : []).slice(0, 4);
+  const mine = [["home", "🏠 家"], ["work", "🏢 公司"]].filter(([k]) => D[k]?.lat);
+  UI.sheet(w === "o" ? "起點" : "終點", `<div class="chips" id="pp-chips" style="margin-bottom:12px"><button class="chip press" data-q="gps">📍 我的位置</button>` +
+    mine.map(([k, t]) => `<button class="chip press" data-q="${k}">${t}</button>`).join("") +
+    rec.map((p, i) => `<button class="chip press" data-q="r${i}">🕘 ${esc(String(p.q || p.name).slice(0, 10))}</button>`).join("") + `</div>` +
+    `<form class="field" id="pp-f">${icon("search")}<input type="search" id="pp-q" enterkeyhint="search" placeholder="打地址或地標，例如：台南火車站" aria-label="搜尋地點" autocomplete="off"><button class="textbtn" type="submit">搜尋</button></form>` +
+    `<div id="pp-res" style="margin-top:10px"></div>`);
+  const res = $("#pp-res");
+  const done = p => { UI.closeSheet(); PLAN[w] = p; PLAN.res = null; PLAN.err = null; renderPlan(); };
+  $("#pp-chips").querySelectorAll("[data-q]").forEach(b => b.onclick = async () => {
+    const q = b.dataset.q;
+    if (q === "gps") {
+      res.innerHTML = `<div class="cap"><span class="spin"></span>定位中…</div>`;
+      try { const c = await here(); done({q: "我的位置", name: "我的位置", lat: c.latitude, lon: c.longitude, gps: true}); }
+      catch (e) { res.innerHTML = `<div class="note bad">${esc(e.message)}</div>`; }
+    } else if (q === "home" || q === "work") {
+      const t = q === "home" ? "家" : "公司";
+      done({q: t, name: t, lat: +D[q].lat, lon: +D[q].lon, mine: true});
+    } else done(rec[+q.slice(1)]);
+  });
+  $("#pp-f").onsubmit = async e => {
+    e.preventDefault();
+    const q = $("#pp-q").value.trim(); if (!q) return;
+    $("#pp-q").blur();
+    res.innerHTML = `<div class="cap"><span class="spin"></span>搜尋中…</div>`;
+    const c = await findPlaces(q, null);
+    if (!c.length) { res.innerHTML = `<div class="note">找不到「${esc(q)}」，換個說法試試（例如加上縣市），或直接打「緯度,經度」。</div>`; return; }
+    res.innerHTML = `<div class="cardlist">` + c.map((p, i) => `<button class="rowlink place press" data-i="${i}"><span class="w"><b>${esc(p.name)}</b><span>${esc(p.addr || "")}</span></span></button>`).join("") + `</div>`;
+    res.querySelectorAll("[data-i]").forEach(b => b.onclick = () => { const p = c[+b.dataset.i]; done({q, name: p.name, lat: p.lat, lon: p.lon}); });
+  };
 }
