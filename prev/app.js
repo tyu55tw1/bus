@@ -2,7 +2,7 @@
 // 程式放 GitHub Pages（公開）；TDX 金鑰和常用資料只存在這支手機的 localStorage。
 // TDX 的資料 API 對瀏覽器預檢（OPTIONS）回 401、沒有 CORS 標頭，網頁不能自己查 → 由安卓外殼 BusBridge 代查（見 設計.md）。
 "use strict";
-const VERSION = "手機版 1.15";
+const VERSION = "手機版 1.16";
 const KEY = "busphone.v1";   // 同一個網域還有行事曆（calphone.v1）、之後的生活助手，名字別撞
 const IS_BETA = location.pathname.includes("/beta/");
 const KIND = {tra: "台鐵", thsr: "高鐵", metro: "捷運", bus: ""};   // 電腦版 favs 的 kind
@@ -72,7 +72,82 @@ const waiting = {};
 let seq = 0, tdxLine = Promise.resolve();
 const nap = ms => new Promise(r => setTimeout(r, ms));
 // 常用、附近、路線同時在查很容易 429：全部排隊、一次一個、間隔 1.2 秒；碰到「查太頻繁」等 6 秒、再等 15 秒各試一次
+// 1.16（2026-12-03）快取：TDX 免費金鑰每分鐘只能查 5 次 →
+//  ・即時到站／公車位置：同一個查詢 15 秒內用剛剛的（TDX 本來就 20～60 秒才更新）；下拉重新整理一定重問
+//  ・路線站序、時刻表（StopOfRoute／Schedule）：存手機 7 天，有就先顯示存的；過期、或那個縣市 TDX 資料版本變了 → 背後悄悄重抓
+//    （DataVersion 一天問一次；到站對不上站序也會標成要重抓）。設定頁「重新下載路線資料」可以全部清掉
+const LIVE_RE = /^v2\/Bus\/(EstimatedTimeOfArrival|RealTimeNearStop)\//, STATIC_RE = /^v2\/Bus\/(StopOfRoute|Schedule)\//;
+const MEMO = new Map(), CKEY = "busphone.cache", VKEY = "busphone.ver", CDAYS = 7 * 86400e3;
+let FRESH = 0;   // 下拉重新整理時設成現在＋3 秒：這段時間即時資料不用快取
+let CC = {}, VER = {};
+try { CC = JSON.parse(localStorage.getItem(CKEY) || "{}") || {}; } catch (e) { CC = {}; }
+try { VER = JSON.parse(localStorage.getItem(VKEY) || "{}") || {}; } catch (e) { VER = {}; }
+const cityOf = p => (p.match(/\/City\/([^/?]+)/) || [])[1] || (p.includes("/InterCity") ? "InterCity" : "");
+function ccSave() {
+  // 手機 localStorage 一共約 5 MB，還要存常用、金鑰 → 快取最多 1.5 MB，超過就丟最久沒用的
+  const oldest = () => Object.entries(CC).sort((a, b) => (a[1].u || 0) - (b[1].u || 0))[0];
+  while (Object.keys(CC).length > 1 && JSON.stringify(CC).length > 1.5e6) delete CC[oldest()[0]];
+  for (let i = 0; i < 40; i++) {
+    try { localStorage.setItem(CKEY, JSON.stringify(CC)); return; } catch (e) {   // 還是存不下：丟最久沒用的
+      const old = Object.entries(CC).sort((a, b) => (a[1].u || 0) - (b[1].u || 0))[0];
+      if (!old) return;
+      delete CC[old[0]];
+    }
+  }
+}
+function ccStale(path) { if (CC[path]) { CC[path].t = 0; ccSave(); } }
+function ccClear() { CC = {}; VER = {}; MEMO.clear(); try { localStorage.removeItem(CKEY); localStorage.removeItem(VKEY); } catch (e) { /* 沒有 */ } }
+const BG = new Set();   // 背後正在重抓的（同一個不要重抓兩次）
+function ccRefresh(path) {
+  if (BG.has(path)) return;
+  BG.add(path);
+  tdxQ(path).then(v => { CC[path] = {t: Date.now(), u: Date.now(), ver: VER[cityOf(path)]?.id, v}; ccSave(); })
+    .catch(() => {}).finally(() => BG.delete(path));
+}
+function verCheck(city) {   // 這個縣市的 TDX 公車資料版本一天問一次；變了 → 這個縣市存的都標成要重抓
+  if (!city || (VER[city] && Date.now() - VER[city].c < 86400e3) || BG.has("ver:" + city)) return;
+  BG.add("ver:" + city);
+  tdxQ(city === "InterCity" ? "v2/Bus/DataVersion/InterCity?$format=JSON" : `v2/Bus/DataVersion/City/${city}?$format=JSON`)
+    .then(j => {
+      const id = j?.VersionID;
+      if (id != null && VER[city]?.id != null && VER[city].id !== id)
+        for (const [p, c] of Object.entries(CC)) if (cityOf(p) === city && c.ver !== id) c.t = 0;
+      VER[city] = {id, c: Date.now()};
+      localStorage.setItem(VKEY, JSON.stringify(VER));
+      ccSave();
+    }).catch(() => {}).finally(() => BG.delete("ver:" + city));
+}
+// 同一個查詢多久內用剛剛的：公車到站／位置 15 秒、台鐵／捷運即時看板 20 秒、台鐵／高鐵「今天」的時刻表 10 分鐘
+// （測試時常用和路線頁幾秒內同一個台鐵 OD 查了兩次）
+const memoTtl = p => LIVE_RE.test(p) ? 15e3 : /LiveBoard/.test(p) ? 20e3 : /DailyTrainTimetable\/OD|DailyTimetable\/OD/.test(p) ? 600e3 : 0;
 function tdx(path) {
+  const ttl = memoTtl(path);
+  if (ttl && Date.now() > FRESH) {
+    const m = MEMO.get(path);
+    if (m && Date.now() - m.t < ttl) return m.p;
+    const p = tdxQ(path);
+    MEMO.set(path, {t: Date.now(), p});
+    p.catch(() => MEMO.delete(path));
+    return p;
+  }
+  if (STATIC_RE.test(path)) {
+    const c = CC[path];
+    if (c) {
+      c.u = Date.now();
+      verCheck(cityOf(path));
+      if (Date.now() - c.t > CDAYS) ccRefresh(path);   // 舊了（或版本變了、對不上）：先給存的，背後重抓
+      return Promise.resolve(c.v);
+    }
+    return tdxQ(path).then(v => {
+      CC[path] = {t: Date.now(), u: Date.now(), ver: VER[cityOf(path)]?.id, v};
+      ccSave();
+      verCheck(cityOf(path));
+      return v;
+    });
+  }
+  return tdxQ(path);
+}
+function tdxQ(path) {
   const again = ms => e => /頻繁|429/.test(e.message) ? nap(ms).then(() => tdx1(path)) : Promise.reject(e);
   const run = tdxLine.then(() => tdx1(path)).catch(again(6000)).catch(again(15000));
   tdxLine = run.catch(() => {}).then(() => nap(1200));
@@ -524,6 +599,9 @@ async function refreshRoute() {
   try {
     cur.eta = await tdx(busPath("EstimatedTimeOfArrival", cur.city) + "?" + routeQ(cur.route));
     cur.t = new Date(); cur.err = "";
+    // 1.16：到站資料裡有存的站序沒有的站（改線了）→ 站序標成要重抓，下次打開就是新的
+    const known = new Set((cur.raw || []).flatMap(r => (r.Stops || []).map(s => s.StopUID)));
+    if (known.size && cur.eta.some(e => e.StopUID && !known.has(e.StopUID))) ccStale(busPath("StopOfRoute", cur.city) + "?" + routeQ(cur.route));
     if (RT.cur === cur) renderRoute();   // 到站時間先顯示，公車位置晚一點補
     try { cur.bus = await tdx(busPath("RealTimeNearStop", cur.city) + "?" + routeQ(cur.route)); } catch (e) { /* 留上一次的位置 */ }
   } catch (e) { cur.err = e.message; }
@@ -872,6 +950,7 @@ function renderSet() {
     <div class="label"><span>資料</span></div><div class="cardlist">
       <button class="setrow press" data-act="import"><span class="w"><b>從電腦版搬過來</b><span>${window.BusBridge ? "手機要開 Tailscale、電腦要開著；把常用站牌、家／公司、常去地點、火車設定複製到手機（電腦版不會動）" : "要在公車 App 裡才能搬"}</span></span><span class="v">${D.imported ? esc(String(D.imported).replace(/:\d\d$/, "")) : "還沒搬"}${icon("chev")}</span></button>
       <a class="setrow press" href="${IS_BETA ? "../app/" : "../beta/"}" style="color:inherit;text-decoration:none"><span class="w"><b>${IS_BETA ? "回正式版" : "打開測試版"}</b><span>${IS_BETA ? "現在開的是測試版" : "先試新功能（資料共用）"}</span></span><span class="v">${icon("chev")}</span></a>
+      <button class="setrow press" data-act="ccclear"><span class="w"><b>重新下載路線資料</b><span>平常會自動更新，不用按；路線、站牌怪怪的才按（存了 ${Object.keys(CC).length} 條）</span></span><span class="v">${icon("chev")}</span></button>
       <button class="setrow press" data-act="wipe"><span class="w"><b style="color:var(--hot)">清除手機裡的資料</b><span>金鑰、常用、家／公司都會刪掉</span></span><span class="v">${icon("trash")}</span></button>
     </div>
     <div class="cap" style="text-align:left">程式放在網路上、打開時自動更新；金鑰、常用站牌只存在手機，不會上傳。</div>
@@ -1048,6 +1127,14 @@ document.addEventListener("click", async ev => {
     if (!window.BusBridge) return toast("要在公車 App 裡才能搬");
     toast("搬資料中…"); return window.BusBridge.importOld();
   }
+  if (act === "ccclear") {   // 1.16：清掉存的站序、時刻表（常用站的時刻表 SCH 也一起重抓），下次用到時重新下載
+    ccClear();
+    for (const k of Object.keys(SCH)) delete SCH[k];
+    schSave();
+    for (const k of Object.keys(SCHED)) delete SCHED[k];
+    b.querySelector(".w span").textContent = "清好了，下次用到時會重新下載";
+    return toast("清好了");
+  }
   if (act === "wipe") {
     if (!b.dataset.sure) { b.dataset.sure = "1"; b.querySelector("b").textContent = "再按一次就清掉"; return; }
     localStorage.removeItem(KEY);
@@ -1088,7 +1175,7 @@ const TABS = UI.tabs([
   if (id === "search" && !RT.city) pickCity(DB.data.city || DB.data.favs.find(f => f.city)?.city || "Tainan");
   if (id === "fav") refreshLive();
 }, "fav");
-UI.ptr($("#fav-scroll"), () => refreshLive());
+UI.ptr($("#fav-scroll"), () => { FRESH = Date.now() + 3000; return refreshLive(); });   // 下拉＝一定重問（1.16）
 render();
 refreshLive();
 // 每 30 秒自動更新（跟電腦版一樣）；App 在背景或不在那一頁就不查，省 TDX 額度
