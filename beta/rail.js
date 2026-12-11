@@ -128,45 +128,93 @@ async function railFind() {
 }
 
 // 一班車停哪些站、現在到哪（台鐵今天用即時位置；高鐵照時刻推算）——電腦版 api_train
+// 1.20（2026-12-11）：停在這頁時每 60 秒重查位置（TDX 約一分鐘更新一次）；螢幕關掉／切走就停，回來馬上查；
+// 「更新於 hh:mm」＋🔄、往下拉也能重查；列車在兩站之間時畫在兩站中間、已過的站變淡、打開自動捲到現在位置；誤點把後面各站時間往後推。
+const TRAIN_EVERY = 60e3;
 async function railTrain(no) {
   const L = RAIL.list;
   const x = L.rows.find(r => r.no === no) || {no};
-  const T = RAIL.train = {no, busy: true, stops: [], cur: null, note: "", x, on: [L.o, L.d]};
+  const T = RAIL.train = {no, kind: L.kind, day: L.day, today: L.today, busy: true, stops: [], cur: null, pos: null, delay: 0, note: "", x, on: [L.o, L.d], at: 0, scrolled: false};
   // 1.4：電腦版 openTrain 的推進頁
   T.s = UI.push(`<header class="top"><button class="back">${icon("back")}火車</button><h1 class="center">${esc(x.type || (L.kind === "thsr" ? "高鐵" : ""))} ${esc(no)} 次</h1><span style="width:60px"></span></header>
-    <div class="scroll"><div class="small muted" style="margin:0 2px 10px">${esc(dayLabel(L.day))}${x.dep ? `・${x.dep} 開 → ${x.arr} 到・往 ${esc(x.to || "")}${x.svc ? "・" + esc(x.svc) : ""}` : ""}</div><div data-body><div class="skel"></div></div></div>`,
-    {onPop: () => { if (RAIL.train === T) RAIL.train = null; }});
-  try {
-    if (L.kind === "tra") {
-      if (!L.today) T.note = "台鐵的車次停靠站只能查今天的。";
-      else {
-        const t = ((await tdx(`v3/Rail/TRA/DailyTrainTimetable/Today/TrainNo/${no}?$format=JSON`)).TrainTimetables || [])[0] || {};
-        T.stops = (t.StopTimes || []).map(s => ({id: s.StationID, name: s.StationName?.Zh_tw || "", arr: (s.ArrivalTime || "").slice(0, 5), dep: (s.DepartureTime || "").slice(0, 5)}));
-        const lv = ((await tdx(`v3/Rail/TRA/TrainLiveBoard?$filter=TrainNo eq '${no}'&$format=JSON`)).TrainLiveBoards || [])[0];
-        const first = T.stops[0]?.dep || T.stops[0]?.arr;
+    <div class="scroll"><div class="small muted" style="margin:0 2px 6px">${esc(dayLabel(L.day))}${x.dep ? `・${x.dep} 開 → ${x.arr} 到・往 ${esc(x.to || "")}${x.svc ? "・" + esc(x.svc) : ""}` : ""}</div>
+    <div class="label" data-upd style="margin-top:0"></div><div data-body><div class="skel"></div></div></div>`,
+    {onPop: () => { clearInterval(T.timer); if (RAIL.train === T) RAIL.train = null; }});
+  UI.ptr($(".scroll", T.s), () => trainLive(T, true));
+  try { await trainStops(T); } catch (e) { T.note = "查不到：" + e.message; }
+  await trainLive(T);
+  if (T.today) T.timer = setInterval(() => { if (!document.hidden && RAIL.train === T) trainLive(T, true); }, TRAIN_EVERY);
+}
+
+async function trainStops(T) {   // 停靠站（時刻表）只查一次
+  const no = T.no;
+  if (T.kind === "tra") {
+    if (!T.today) { T.note = "台鐵的車次停靠站只能查今天的。"; return; }
+    const t = ((await tdx(`v3/Rail/TRA/DailyTrainTimetable/Today/TrainNo/${no}?$format=JSON`)).TrainTimetables || [])[0] || {};
+    T.stops = (t.StopTimes || []).map(s => ({id: s.StationID, name: s.StationName?.Zh_tw || "", arr: (s.ArrivalTime || "").slice(0, 5), dep: (s.DepartureTime || "").slice(0, 5)}));
+  } else {
+    const x = (await tdx(`v2/Rail/THSR/DailyTimetable/TrainDate/${T.day}?$filter=DailyTrainInfo/TrainNo eq '${no}'&$format=JSON`))[0] || {};
+    T.stops = (x.StopTimes || []).map(s => ({id: s.StationID, name: s.StationName?.Zh_tw || "", arr: (s.ArrivalTime || "").slice(0, 5), dep: (s.DepartureTime || "").slice(0, 5)}));
+  }
+}
+
+// 現在到哪：T.pos＝站序（在站上／整數）或兩站中間（.5）；fresh＝按 🔄／下拉，一定重問 TDX
+async function trainLive(T, fresh) {
+  if (T.live) return T.live;
+  T.live = (async () => {
+    if (fresh) FRESH = Date.now() + 3000;
+    T.busy = true; drawUpd(T);
+    const n = T.stops.length;
+    try {
+      if (!n || !T.today) { /* 沒停靠站或不是今天：不用查位置 */ }
+      else if (T.kind === "tra") {
+        const lv = ((await tdx(`v3/Rail/TRA/TrainLiveBoard?$filter=TrainNo eq '${T.no}'&$format=JSON`)).TrainLiveBoards || [])[0];
+        const first = T.stops[0].dep || T.stops[0].arr;
+        T.cur = T.pos = null; T.delay = 0;
         if (first && minsTo(first) > 30) T.note = `還沒發車（${first} 從${T.stops[0].name}出發）`;   // 半夜 TDX 還留著前一天的位置
         else if (lv) {
-          T.cur = T.stops.findIndex(s => s.id === lv.StationID);
-          if (T.cur < 0) T.cur = null;
-          const at = T.cur != null ? T.stops[T.cur].name : lv.StationName?.Zh_tw || lv.StationID;
-          T.note = `現在：${at} ${["進站中", "在站上", "已離站"][lv.TrainStationStatus] || ""}・${delayText(lv.DelayTime ?? 0)}`;
+          let i = T.stops.findIndex(s => s.id === lv.StationID);
+          const st = lv.TrainStationStatus, at = i >= 0 ? T.stops[i].name : lv.StationName?.Zh_tw || lv.StationID;
+          T.delay = lv.DelayTime ?? 0;
+          if (i >= 0) {
+            T.cur = i;
+            T.pos = st === 2 && i < n - 1 ? i + .5 : st === 0 && i > 0 ? i - .5 : i;
+          }
+          const nxt = i >= 0 && st === 2 && i < n - 1 ? `，下一站 ${T.stops[i + 1].name}` : "";
+          T.note = i === n - 1 && st !== 0 ? `已到終點 ${at}・${delayText(T.delay)}` :
+            `現在：${at} ${["進站中", "在站上", "已離站"][st] || ""}${nxt}・${delayText(T.delay)}`;
         } else T.note = "目前沒有這班車的即時位置（可能還沒發車或已經到站）";
-      }
-    } else {
-      const x = (await tdx(`v2/Rail/THSR/DailyTimetable/TrainDate/${L.day}?$filter=DailyTrainInfo/TrainNo eq '${no}'&$format=JSON`))[0] || {};
-      T.stops = (x.StopTimes || []).map(s => ({id: s.StationID, name: s.StationName?.Zh_tw || "", arr: (s.ArrivalTime || "").slice(0, 5), dep: (s.DepartureTime || "").slice(0, 5)}));
-      if (L.today && T.stops.length) {
+      } else {   // 高鐵：照時刻推算（不用查 TDX）
         const hm = hmNow(), passed = T.stops.map((s, i) => (s.dep || s.arr) && (s.dep || s.arr) <= hm ? i : -1).filter(i => i >= 0);
         const last = passed[passed.length - 1];
+        T.cur = T.pos = null;
         if (last == null) T.note = `還沒發車（${T.stops[0].dep || T.stops[0].arr} 從${T.stops[0].name}出發）`;
-        else if (last < T.stops.length - 1) { T.cur = last; T.note = `照時刻推算：已過 ${T.stops[last].name}，下一站 ${T.stops[last + 1].name}`; }
-        else T.note = "這班車已經到終點了";
+        else if (last < n - 1) { T.cur = last; T.pos = last + .5; T.note = `照時刻推算：已過 ${T.stops[last].name}，下一站 ${T.stops[last + 1].name}`; }
+        else { T.pos = n - 1; T.note = "這班車已經到終點了"; }
       }
-    }
-  } catch (e) { T.note = "查不到：" + e.message; }
-  T.busy = false;
-  if (RAIL.train === T) drawTrain();
+      T.err = "";
+      T.at = Date.now();
+    } catch (e) { T.err = e.message; if (!T.at) T.note = "查不到：" + e.message; }
+    T.busy = false;
+    if (RAIL.train === T) drawTrain();
+  })();
+  try { await T.live; } finally { T.live = null; }
 }
+
+const hmAdd = (hm, m) => { if (!hm || !m) return hm; const t = (hmMin(hm) + m) % 1440; return `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`; };
+function drawUpd(T) {   // 標題下「更新於 hh:mm」＋🔄
+  const u = T.s && $("[data-upd]", T.s);
+  if (!u) return;
+  const live = T.today && T.stops.length;
+  u.innerHTML = !live ? "" : `<span>${T.busy ? '<span class="spin"></span>更新中…' : T.at ? `更新於 ${new Date(T.at).toTimeString().slice(0, 5)}・每分鐘自動更新` : ""}${T.err && T.at ? `・<span class="bad-t">剛剛沒查到（${esc(T.err)}）</span>` : ""}</span>
+    <button data-act="rtrainrf" aria-label="重新整理"${T.busy ? " disabled" : ""}>🔄 重新整理</button>`;
+  const b = $("[data-act=rtrainrf]", u);
+  if (b) b.onclick = () => trainLive(T, true);
+}
+document.addEventListener("visibilitychange", () => {   // 回到 App：車次頁開著就馬上查一次
+  const T = RAIL.train;
+  if (!document.hidden && T && T.timer && T.s?.isConnected && Date.now() - T.at > 10e3) trainLive(T, true);
+});
 
 async function metroLook() {
   const D = railSet(), op = D.metroOp;
@@ -252,12 +300,25 @@ function railResHtml(kind) {
 function drawTrain() {
   const T = RAIL.train;
   if (!T || !T.s || !T.s.isConnected) return;
+  drawUpd(T);
   const body = $("[data-body]", T.s);
   if (!T.stops.length) { body.innerHTML = `<div class="note">${esc(T.note || "查不到這班車的停靠站。")}</div>`; return; }
+  const P = T.pos, d = T.delay || 0;
+  // 時間：還沒到的站照誤點往後推（「預計 hh:mm」，原本的時間小字）
+  const tm = (x, i) => {
+    const t = x.arr && x.dep && x.arr !== x.dep ? `${x.arr} 到・${x.dep} 開` : x.dep || x.arr;
+    if (!d || P == null || i <= P) return esc(t);
+    const a = hmAdd(x.arr, d), b = hmAdd(x.dep, d);
+    return `<b class="bad-t">預計 ${esc(a && b && a !== b ? `${a} 到・${b} 開` : b || a)}</b><small class="muted" style="display:block;text-align:right">原 ${esc(t)}</small>`;
+  };
+  const betw = i => P === i + .5 ? `<div class="stop betw now"><span class="busm">車</span><span class="nm small">往 ${esc(T.stops[i + 1].name)} 途中${d ? `・晚 ${d} 分` : ""}</span></div>` : "";
   body.innerHTML = (T.note ? `<div class="card" style="margin-bottom:10px"><b>${esc(T.note)}</b></div>` : "") +
-    `<div class="card"><div class="line">` + T.stops.map((x, i) => `<div class="stop${T.on.includes(x.id) ? " mine" : ""}${T.cur != null && i < T.cur ? " past" : ""}">` +
-      (i === T.cur ? `<span class="busm">車</span>` : "") + `<span class="nm">${esc(x.name)}${T.on.includes(x.id) ? `<small>${x.id === T.on[0] ? "上車" : "下車"}</small>` : ""}</span>` +
-      `<span class="e">${x.arr && x.dep && x.arr !== x.dep ? `${esc(x.arr)} 到・${esc(x.dep)} 開` : esc(x.dep || x.arr)}</span></div>`).join("") + `</div></div>`;
+    `<div class="card"><div class="line">` + T.stops.map((x, i) => `<div class="stop${T.on.includes(x.id) ? " mine" : ""}${P != null && i < P ? " past" : ""}${P === i ? " now" : ""}">` +
+      (P === i ? `<span class="busm">車</span>` : "") + `<span class="nm">${esc(x.name)}${T.on.includes(x.id) ? `<small>${x.id === T.on[0] ? "上車" : "下車"}</small>` : ""}</span>` +
+      `<span class="e">${tm(x, i)}</span></div>` + betw(i)).join("") + `</div></div>`;
+  // 第一次畫出位置時自動捲過去（之後每分鐘更新不動使用者捲的位置）
+  const cur = $(".stop.now", body);
+  if (cur && !T.scrolled) { T.scrolled = true; requestAnimationFrame(() => cur.scrollIntoView({block: "center"})); }
 }
 
 function metroHtml(D) {
