@@ -21,6 +21,14 @@
 .stop.hl { background: var(--flag); border-radius: 8px; padding-left: 6px; padding-right: 6px; }
 .stop .e.off { color: var(--muted); }
 
+/* 火車車次頁（1.20）：已過的站變淡、現在位置、兩站之間的「途中」列 */
+.stop.past { opacity: .5; }
+.stop.past::before { background: var(--line); border-color: var(--line); }
+.stop.now .nm { color: var(--hot); font-weight: 700; }
+.stop.betw { padding: 8px 0; min-height: 34px; border-bottom-style: dashed; }
+.stop.betw::before { display: none; }
+.stop.betw .nm { color: var(--hot); font-weight: 700; }
+
 /* 站牌頁：路線列包在 display:contents 的按鈕裡，按鈕預設置中會傳下來，改回靠左 */
 .rrow .w { text-align: left; }
 
