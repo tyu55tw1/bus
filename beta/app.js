@@ -2,7 +2,7 @@
 // 程式放 GitHub Pages（公開）；TDX 金鑰和常用資料只存在這支手機的 localStorage。
 // TDX 的資料 API 對瀏覽器預檢（OPTIONS）回 401、沒有 CORS 標頭，網頁不能自己查 → 由安卓外殼 BusBridge 代查（見 設計.md）。
 "use strict";
-const VERSION = "手機版 1.20";
+const VERSION = "手機版 1.21";
 const KEY = "busphone.v1";   // 同一個網域還有行事曆（calphone.v1）、之後的生活助手，名字別撞
 const IS_BETA = location.pathname.includes("/beta/");
 const KIND = {tra: "台鐵", thsr: "高鐵", metro: "捷運", bus: ""};   // 電腦版 favs 的 kind
@@ -69,7 +69,7 @@ setInterval(() => {
 // ════════════ TDX（由 App 代查） ════════════
 // tdx("v2/Bus/Route/City/Taipei?$top=1") → JSON；App 查完呼叫 window.onTdx(id, 文字, 錯誤)
 const waiting = {};
-let seq = 0, tdxLine = Promise.resolve();
+let seq = 0;
 const nap = ms => new Promise(r => setTimeout(r, ms));
 // 常用、附近、路線同時在查很容易 429：全部排隊、一次一個、間隔 1.2 秒；碰到「查太頻繁」等 6 秒、再等 15 秒各試一次
 // 1.16（2026-12-03）快取：TDX 免費金鑰每分鐘只能查 5 次 →
@@ -101,13 +101,13 @@ const BG = new Set();   // 背後正在重抓的（同一個不要重抓兩次�
 function ccRefresh(path) {
   if (BG.has(path)) return;
   BG.add(path);
-  tdxQ(path).then(v => { CC[path] = {t: Date.now(), u: Date.now(), ver: VER[cityOf(path)]?.id, v}; ccSave(); })
+  tdxQ(path, true).then(v => { CC[path] = {t: Date.now(), u: Date.now(), ver: VER[cityOf(path)]?.id, v}; ccSave(); })
     .catch(() => {}).finally(() => BG.delete(path));
 }
 function verCheck(city) {   // 這個縣市的 TDX 公車資料版本一天問一次；變了 → 這個縣市存的都標成要重抓
   if (!city || (VER[city] && Date.now() - VER[city].c < 86400e3) || BG.has("ver:" + city)) return;
   BG.add("ver:" + city);
-  tdxQ(city === "InterCity" ? "v2/Bus/DataVersion/InterCity?$format=JSON" : `v2/Bus/DataVersion/City/${city}?$format=JSON`)
+  tdxQ(city === "InterCity" ? "v2/Bus/DataVersion/InterCity?$format=JSON" : `v2/Bus/DataVersion/City/${city}?$format=JSON`, true)
     .then(j => {
       const id = j?.VersionID;
       if (id != null && VER[city]?.id != null && VER[city].id !== id)
@@ -120,12 +120,12 @@ function verCheck(city) {   // 這個縣市的 TDX 公車資料版本一天問�
 // 同一個查詢多久內用剛剛的：公車到站／位置 15 秒、台鐵／捷運即時看板 20 秒、台鐵／高鐵「今天」的時刻表 10 分鐘
 // （測試時常用和路線頁幾秒內同一個台鐵 OD 查了兩次）
 const memoTtl = p => LIVE_RE.test(p) ? 15e3 : /LiveBoard/.test(p) ? 20e3 : /DailyTrainTimetable\/OD|DailyTimetable\/OD/.test(p) ? 600e3 : 0;
-function tdx(path) {
+function tdx(path, bg) {   // bg：背後補資料用的，排到畫面上要看的後面
   const ttl = memoTtl(path);
   if (ttl && Date.now() > FRESH) {
     const m = MEMO.get(path);
     if (m && Date.now() - m.t < ttl) return m.p;
-    const p = tdxQ(path);
+    const p = tdxQ(path, bg);
     MEMO.set(path, {t: Date.now(), p});
     p.catch(() => MEMO.delete(path));
     return p;
@@ -138,20 +138,40 @@ function tdx(path) {
       if (Date.now() - c.t > CDAYS) ccRefresh(path);   // 舊了（或版本變了、對不上）：先給存的，背後重抓
       return Promise.resolve(c.v);
     }
-    return tdxQ(path).then(v => {
+    return tdxQ(path, bg).then(v => {
       CC[path] = {t: Date.now(), u: Date.now(), ver: VER[cityOf(path)]?.id, v};
       ccSave();
       verCheck(cityOf(path));
       return v;
     });
   }
-  return tdxQ(path);
+  return tdxQ(path, bg);
 }
-function tdxQ(path) {
-  const again = ms => e => /頻繁|429/.test(e.message) ? nap(ms).then(() => tdx1(path)) : Promise.reject(e);
-  const run = tdxLine.then(() => tdx1(path)).catch(again(6000)).catch(again(15000));
-  tdxLine = run.catch(() => {}).then(() => nap(1200));
-  return run;
+// 1.21（2026-12-13）分兩條隊：畫面上要看的（到站、路線、台鐵）先查；背後補的（時刻表、資料版本、過期重抓）等前面空了才查。
+// 之前排同一條隊，打開 App 時到站時間常排在補時刻表後面，要等好幾秒。還是一次一個、間隔 1.2 秒，碰到上限等 6 秒、15 秒各再試一次。
+const QHI = [], QLO = [];
+let qBusy = false, qLast = 0;
+function tdxQ(path, bg) {
+  return new Promise((ok, bad) => { (bg ? QLO : QHI).push({path, ok, bad}); qPump(); });
+}
+async function qPump() {
+  if (qBusy) return;
+  qBusy = true;
+  try {
+    while (QHI.length || QLO.length) {
+      const gap = qLast + 1200 - Date.now();
+      if (gap > 0) await nap(gap);
+      const job = QHI.shift() || QLO.shift();
+      let err = null;
+      for (const wait of [0, 6000, 15000]) {
+        if (wait) await nap(wait);
+        try { job.ok(await tdx1(job.path)); err = null; break; }
+        catch (e) { err = e; if (!/頻繁|429/.test(e.message)) break; }
+      }
+      if (err) job.bad(err);
+      qLast = Date.now();
+    }
+  } finally { qBusy = false; }
 }
 function tdx1(path) {
   if (!window.BusBridge) return Promise.reject(new Error("要在公車 App 裡才查得到（瀏覽器不能直接查 TDX）"));
@@ -312,8 +332,8 @@ async function refreshSched(favs) {
       try {
         if (!raw[k]) {
           const q = `?$filter=RouteName/Zh_tw eq '${f.route}'&$format=JSON`;
-          const rows = await tdx(busPath("Schedule", f.city) + q);
-          raw[k] = {rows, stops: await tdx(busPath("StopOfRoute", f.city) + q)};
+          const rows = await tdx(busPath("Schedule", f.city) + q, true);
+          raw[k] = {rows, stops: await tdx(busPath("StopOfRoute", f.city) + q, true)};
         }
         // 同一條路線的常用（例如去程、回程兩個橘3）一起算，不用再查一次；算好馬上存，中途撞上限也不會白查
         for (const g of favs) if (g.city + "|" + g.route === k) SCH[schKey(g)] = schedBuild(g, raw[k].rows || [], raw[k].stops);
