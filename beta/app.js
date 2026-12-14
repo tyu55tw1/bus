@@ -2,7 +2,7 @@
 // 程式放 GitHub Pages（公開）；TDX 金鑰和常用資料只存在這支手機的 localStorage。
 // TDX 的資料 API 對瀏覽器預檢（OPTIONS）回 401、沒有 CORS 標頭，網頁不能自己查 → 由安卓外殼 BusBridge 代查（見 設計.md）。
 "use strict";
-const VERSION = "手機版 1.21";
+const VERSION = "手機版 1.22";
 const KEY = "busphone.v1";   // 同一個網域還有行事曆（calphone.v1）、之後的生活助手，名字別撞
 const IS_BETA = location.pathname.includes("/beta/");
 const KIND = {tra: "台鐵", thsr: "高鐵", metro: "捷運", bus: ""};   // 電腦版 favs 的 kind
@@ -1252,3 +1252,12 @@ setInterval(() => {
 setInterval(() => { const a = $("#fav-age"); if (a && LIVE.t) a.textContent = UI.ago(LIVE.t.getTime()); }, 5000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshLive(); renderRemind(); } });
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+// 1.22：鍵盤收起、畫面大小改變時，把被瀏覽器捲走的外框拉回原位（標題被切、底部露出抽屜邊）
+function fixShift() {
+  if (window.scrollY) window.scrollTo(0, 0);
+  for (const el of [document.documentElement, document.body, ...document.querySelectorAll(".app, .screen, .pane")])
+    if (el.scrollTop || el.scrollLeft) { el.scrollTop = 0; el.scrollLeft = 0; }
+}
+window.visualViewport?.addEventListener("resize", () => setTimeout(fixShift, 50));
+document.addEventListener("focusout", () => setTimeout(fixShift, 300));
+window.addEventListener("resize", () => setTimeout(fixShift, 50));

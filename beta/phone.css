@@ -35,3 +35,6 @@
 /* 快到提醒：選中的那一班 */
 #remind-box .rowlink.on { background: var(--accent-soft); border-radius: 12px; padding-left: 8px; padding-right: 8px; }
 svg.sel { width: 22px; height: 22px; color: var(--accent); }
+
+/* 1.22：鍵盤彈出時瀏覽器會把整個外框往上捲，收起後不會回來（標題被切、底部露出抽屜邊）→ 外框不准捲 */
+html, body, .app, .screen, .pane { overflow: clip; }
